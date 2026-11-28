@@ -7,10 +7,10 @@
 # (uniform over an object's eligible element sets, in rounds), the cap, the run
 # settings and the eccentricity bins were approved 2026-11-25, and the fit-misfit flag
 # added then. The dev_time stream (roles and dev_time_share) was added 2026-11-28 with
-# the time-held-out development split; its share is proposed, pending approval.
+# the time-held-out development split; its share was approved 2026-11-28.
 
 [generation]
-status = "approved 2026-11-25"
+status = "approved 2026-11-25; dev_time_share approved 2026-11-28"
 
 [generation.sampling]
 # Seed of every draw: the order in which an object's eligible epochs are tried, the
@@ -20,7 +20,7 @@ seed = 20261124
 # drawn. dev_time windows (development objects inside a time block, see
 # config/splits.toml) are drawn as their own stream, to dev_time_share of each stage.
 roles = ["train", "dev", "dev_time"]
-# Share of each stage that is dev_time windows (proposed 2026-11-28, pending approval):
+# Share of each stage that is dev_time windows (approved 2026-11-28):
 # position i of a sample is a dev_time window when floor((i + 1) * share) > floor(i *
 # share), so the first n windows hold floor(n * share) of them (5,000 of the first
 # batch's 50,000, about 1,250 per block) and a smaller stage is still the first part of

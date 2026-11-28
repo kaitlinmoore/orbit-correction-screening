@@ -1672,8 +1672,22 @@ def status_counts(records: Iterable[dict]) -> dict[str, int]:
 CODE_DIRS = ("src", "scripts", "config")
 
 
+class ProvenanceError(RuntimeError):
+    """The code or environment of a run can't be pinned, so the run is refused.
+
+    Raised by :func:`code_provenance` when git gives no answer or hides changes, and
+    by :func:`check_same_checkout` when a script and the package come from different
+    checkouts. Refusing is the point: a plan that pins nothing (``commit: null``)
+    would match any later call that also pins nothing, whatever the code is.
+    """
+
+
 def code_provenance(repo: str | Path = REPO) -> dict:
     """The code a run used: commit, tracked changes, untracked files, and a digest of both.
+
+    Every git call must succeed (refusal decided 2026-11-28). Before that, a git
+    failure gave ``commit: None, dirty: False``, and a resume where git failed again
+    matched it whatever the code was.
 
     Returns:
         ``commit`` (HEAD), ``dirty`` (tracked files differ from it),
@@ -1682,15 +1696,41 @@ def code_provenance(repo: str | Path = REPO) -> dict:
         SHA-256 of ``git diff HEAD`` plus each untracked file's path and bytes, or
         None for a clean tree. Two calls agree on everything only if the code is the
         same, so a run plan can pin it even on a tree with changes.
+
+    Raises:
+        ProvenanceError: git can't be run, any git call exits non-zero (no
+            repository, ``GIT_DIR`` pointing nowhere, a tree exported without
+            ``.git``), HEAD doesn't resolve, or a tracked file carries the
+            skip-worktree or assume-unchanged flag (``git ls-files -v`` tag ``S`` or a
+            lowercase tag). Git leaves flagged files out of ``status`` and ``diff``,
+            so an edit to one would not be seen.
     """
     import hashlib
     import subprocess
 
     def git(*a, strip=True):
-        out = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, check=False
-                             ).stdout.decode("utf-8", "surrogateescape")
+        try:
+            r = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, check=False)
+        except OSError as exc:
+            raise ProvenanceError(f"git could not be run for {repo}: {exc}") from exc
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace").strip()[:300]
+            raise ProvenanceError(f"`git {' '.join(a)}` failed for {repo} "
+                                  f"(exit {r.returncode}): {err}; the code can't be pinned")
+        out = r.stdout.decode("utf-8", "surrogateescape")
         return out.strip() if strip else out
 
+    commit = git("rev-parse", "--verify", "HEAD")
+    if not commit:
+        raise ProvenanceError(f"no commit for {repo}; the code can't be pinned")
+    # tag S: skip-worktree; a lowercase tag: assume-unchanged (both hide edits from git)
+    flagged = [line[2:] for line in git("ls-files", "-v", strip=False).splitlines()
+               if line and (line[0] == "S" or line[0].islower())]
+    if flagged:
+        raise ProvenanceError(
+            f"{len(flagged)} tracked files carry skip-worktree or assume-unchanged flags "
+            f"(first: {flagged[0]}); git would not see edits to them. Clear the flags "
+            "(git update-index --no-skip-worktree / --no-assume-unchanged) first")
     dirty = bool(git("status", "--porcelain", "--untracked-files=no"))
     untracked = [x for x in git("ls-files", "--others", "--exclude-standard", "--",
                                 *CODE_DIRS).splitlines() if x]
@@ -1704,9 +1744,122 @@ def code_provenance(repo: str | Path = REPO) -> dict:
             if path.is_file():
                 h.update(path.read_bytes())
         digest = h.hexdigest()
-    return {"commit": git("rev-parse", "HEAD") or None, "dirty": dirty,
+    return {"commit": commit, "dirty": dirty,
             "untracked_files": len(untracked), "untracked_paths": untracked,
             "worktree_sha256": digest}
+
+
+def check_same_checkout(script_repo: str | Path, repo: str | Path = REPO) -> None:
+    """Refuse a script run from another checkout than the package it imports.
+
+    :func:`code_provenance` pins the checkout the *package* lives in. A script from a
+    second checkout (each worktree has its own environment, so this can happen) would
+    run unpinned code: an edit to it would not be seen. ``script_repo`` is the
+    checkout root the script computes from its own path.
+
+    Raises:
+        ProvenanceError: the two roots differ.
+    """
+    a, b = Path(script_repo).resolve(), Path(repo).resolve()
+    if a != b:
+        raise ProvenanceError(f"the script is in {a} but orbit_correction is imported from "
+                              f"{b}; run the script from the checkout the package comes from")
+
+
+#: Distributions whose versions :func:`environment_provenance` pins (the Orekit stack
+#: comes from :func:`orbit_correction.truth_prop.orekit_provenance`).
+ENVIRONMENT_PACKAGES = ("numpy", "scipy", "pyarrow", "sgp4", "astropy", "astropy-iers-data",
+                        "pyerfa")
+
+
+def environment_provenance() -> dict:
+    """The software environment of a run, for the run plan (pinned 2026-11-28).
+
+    Returns:
+        ``python`` (version and implementation), ``packages`` (version of each of
+        :data:`ENVIRONMENT_PACKAGES`, None if not installed), ``orekit_stack``
+        (:func:`orbit_correction.truth_prop.orekit_provenance`: orekit-jpype, jpype1,
+        jdk4py and the orekit-data bundle; no JVM is started) and ``eop``
+        (:func:`orbit_correction.frames.eop_provenance`: the Earth-orientation table in
+        use, its file, hash and coverage). ``uv.lock`` is pinned through the commit;
+        this pins what is actually installed, which can differ from the lock.
+    """
+    import platform
+    import sys
+    from importlib.metadata import PackageNotFoundError, version
+
+    from orbit_correction import frames, truth_prop
+
+    packages = {}
+    for name in ENVIRONMENT_PACKAGES:
+        try:
+            packages[name] = version(name)
+        except PackageNotFoundError:
+            packages[name] = None
+    return {
+        "python": {"version": sys.version.split()[0],
+                   "implementation": platform.python_implementation()},
+        "packages": packages,
+        "orekit_stack": truth_prop.orekit_provenance(),
+        "eop": frames.eop_provenance(),
+    }
+
+
+def space_weather_sha256(space_weather) -> str:
+    """SHA-256 of a parsed space-weather table's arrays (dates, sections, Kp, ap, scalars).
+
+    :func:`run_generation` pins this, so a resume with other space-weather values is
+    refused even when the library is called directly (the script also pins the source
+    file's bytes). The header lines are not included: they don't feed any value.
+    """
+    import hashlib
+    import json
+
+    h = hashlib.sha256()
+    h.update(np.asarray(space_weather.dates, dtype="datetime64[D]").astype(np.int64).tobytes())
+    h.update(json.dumps([str(s) for s in space_weather.section]).encode())
+    for arr in (space_weather.kp_x10, space_weather.ap):
+        h.update(np.ascontiguousarray(np.asarray(arr, dtype=np.float64)).tobytes())
+    for name in sorted(space_weather.scalars):
+        h.update(name.encode() + b"\0")
+        h.update(np.ascontiguousarray(np.asarray(space_weather.scalars[name],
+                                                 dtype=np.float64)).tobytes())
+    h.update(b"monthly_fit" if space_weather.had_monthly_fit else b"no_monthly_fit")
+    return h.hexdigest()
+
+
+def check_window_labels(windows, split_cfg, last_observed_date_utc: str,
+                        history_end_utc: str | None) -> dict:
+    """Relabel a window table with the current split code; refuse on any difference.
+
+    The run otherwise trusts the ``split`` column it is given. The script already
+    checks that ``config/splits.toml`` is the one the pool was built with; this
+    checks the label *code* too, so a rule change in ``splits.py`` (or here) with no
+    config change can't pass silently. Uses :func:`label_pool` with the pool's own
+    last fully observed day and history end (from its manifest). Each label depends
+    only on the window's own object and epoch, so relabeling the windows alone gives
+    the labels their pool rows got.
+
+    Returns:
+        ``{"n_windows", "n_differ": 0, "last_observed_date_utc", "history_end_utc"}``.
+
+    Raises:
+        ValueError: any stored label differs from the recomputed one.
+    """
+    labeled, _, _ = label_pool(windows.drop_columns(["split"]), split_cfg,
+                               last_observed_date_utc, history_end_utc=history_end_utc)
+    now = np.asarray(labeled.column("split").to_pylist(), dtype=object)
+    stored = np.asarray(windows.column("split").to_pylist(), dtype=object)
+    bad = np.flatnonzero(now != stored)
+    if bad.size:
+        i = int(bad[0])
+        ids = windows.column("norad_id").to_pylist()
+        raise ValueError(
+            f"{bad.size} of {windows.num_rows} windows carry a split label the current split "
+            f"code doesn't give (first: row {i}, NORAD {ids[i]}, stored {stored[i]!r}, now "
+            f"{now[i]!r}); resample from a pool labeled with this code")
+    return {"n_windows": windows.num_rows, "n_differ": 0,
+            "last_observed_date_utc": last_observed_date_utc, "history_end_utc": history_end_utc}
 
 
 def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s, residual_cfg,
@@ -1724,9 +1877,14 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
     (:func:`table_sha256`: labels and elements included), the horizon values, the
     residual settings, the truth settings, the start rule and ap switch, the
     conversion, the flag threshold, the code (:func:`code_provenance`, untracked files
-    and uncommitted changes included) and everything in ``plan_extra`` (the script
+    and uncommitted changes included), the software environment
+    (:func:`environment_provenance`: Python, package versions, the Orekit stack and
+    the Earth-orientation table), the parsed space-weather values
+    (:func:`space_weather_sha256`) and everything in ``plan_extra`` (the script
     passes the hashes of every config, the space-weather source and copy, the windows
-    file and the pool manifest). Every chunk marker records the plan's hash and the
+    file and the pool manifest). The code must be pinnable: if git gives no answer or
+    hides changes (:class:`ProvenanceError`), the run is refused before anything is
+    written. Every chunk marker records the plan's hash and the
     code; a marker of another plan in the directory is refused too (it means the plan
     file was replaced). Chunks already complete (:func:`chunk_is_complete`) are
     skipped; the rest are generated. Memory is bounded by one chunk.
@@ -1756,6 +1914,7 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
 
     Raises:
         ValueError: windows with another label, a plan or marker of another run.
+        ProvenanceError: the code can't be pinned (see :func:`code_provenance`).
     """
     import dataclasses
     import datetime as dt_mod
@@ -1767,12 +1926,12 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
     if not labels <= set(RUN_LABELS):
         raise ValueError(f"windows carry split labels {sorted(labels - set(RUN_LABELS))}; "
                          f"a run takes only {RUN_LABELS}")
+    # refused before anything is written if the code can't be pinned
+    code = code_provenance()
     out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
     digest = _ids_digest(windows)
     truth_json = json.dumps(dataclasses.asdict(truth_cfg), sort_keys=True)
     dt_arr = np.ascontiguousarray(np.asarray(dt_s, dtype=np.float64))
-    code = code_provenance()
     plan = {
         "run_id": settings.run_id, "label": settings.label,
         "chunk_windows": settings.chunk_windows, "include_observed": settings.include_observed,
@@ -1787,9 +1946,14 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
         "rtn_conversion": RTN_CONVERSION,
         "fit_rms_flag_m": settings.fit_rms_flag_m,
         "code": code,
+        # pinned 2026-11-28: the installed software, and the space-weather values the
+        # rows' as-of fields read (also when the library is called directly)
+        "environment": environment_provenance(),
+        "space_weather_parsed_sha256": space_weather_sha256(space_weather),
         **json.loads(json.dumps(plan_extra or {}, default=str)),
     }
     plan_sha256 = _json_sha256(plan)
+    out.mkdir(parents=True, exist_ok=True)
     plan_path = out / "run_plan.json"
     if plan_path.exists():
         old = json.loads(plan_path.read_text())
@@ -1895,6 +2059,12 @@ __all__ = [
     "PoolResult",
     "REISSUE_MAX_GAP_S",
     "CODE_DIRS",
+    "ENVIRONMENT_PACKAGES",
+    "ProvenanceError",
+    "check_same_checkout",
+    "check_window_labels",
+    "environment_provenance",
+    "space_weather_sha256",
     "RTN_CONVERSION",
     "RUN_LABELS",
     "ReissueStats",

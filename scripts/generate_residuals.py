@@ -1,15 +1,15 @@
 """Generate residual rows for a window sample: chunked, resumable, every window logged.
 
     uv run --group datagen python scripts/generate_residuals.py \\
-        --windows data/derived/windows/pilot/windows.parquet \\
+        --windows data/derived/windows/first_batch_v5/windows.parquet \\
         --space-weather data/raw/celestrak/SW-All.txt \\
-        --out-root data/derived/residuals --run-id pilot_baseline
+        --out-root data/derived/residuals --run-id <run-id>
 
     # the labeled daily-Ap sensitivity run on the subsample:
     uv run --group datagen python scripts/generate_residuals.py \\
-        --windows data/derived/windows/pilot/windows_dailyap.parquet --daily-ap \\
+        --windows data/derived/windows/first_batch_v5/windows_dailyap.parquet --daily-ap \\
         --space-weather data/raw/celestrak/SW-All.txt \\
-        --out-root data/derived/residuals --run-id pilot_dailyap
+        --out-root data/derived/residuals --run-id <run-id>_dailyap
 
 What runs where: SGP4 (the window grid, the epoch state and, under the fitted start
 rule, the SGP4 samples over the fit span before the epoch), the rows and the files in
@@ -37,6 +37,16 @@ records) must hash to what the windows manifest records, and the pool's
 space-weather copy is written once: a rerun builds it again to a temporary file and
 keeps the existing copy if the bytes are the same (refusing if they differ).
 
+Further refusals (2026-11-28), all before the run directory is made: the script must
+live in the same checkout as the ``orbit_correction`` package it imports; git must
+answer for that checkout, with no tracked file flagged skip-worktree or
+assume-unchanged (:func:`orbit_correction.generation.code_provenance`); and every
+window's stored split label must be the one the current split code gives it, with the
+pool's own last observed day and history end
+(:func:`orbit_correction.generation.check_window_labels`). The plan also pins the
+software environment (Python, package versions, the Orekit stack, the
+Earth-orientation table) and the parsed space-weather values.
+
 ``--daily-ap`` runs truth with NRLMSISE-00 switch 9 = +1 (daily Ap) instead of the
 configured -1 (3-hour ap array), labels every output ``dailyap`` and leaves
 ``config/truth.toml`` unchanged. A worker that dies breaks the pool: the chunk is
@@ -59,6 +69,7 @@ import pyarrow.parquet as pq
 from orbit_correction import generation, residuals, truth_prop
 from orbit_correction.frames import tt_seconds_to_utc_isot
 from orbit_correction.spaceweather import parse_spaceweather
+from orbit_correction.splits import load_split_config
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -83,6 +94,10 @@ def main(argv=None) -> int:
                    help="pool_manifest.json the windows came from (default: the path the "
                         "windows manifest records)")
     args = p.parse_args(argv)
+
+    # the code must be pinnable, and the script must be part of what is pinned
+    generation.check_same_checkout(REPO)
+    generation.code_provenance(REPO)
 
     gcfg = generation.load_generation_config(args.config)
     rcfg = residuals.load_residual_config(args.residual_config)
@@ -122,11 +137,19 @@ def main(argv=None) -> int:
             raise SystemExit(f"config/{name} differs from the one the pool was built with")
 
     windows = pq.read_table(args.windows)
-    if args.limit is not None:
-        windows = windows.slice(0, args.limit)
     roles = set(windows.column("split").to_pylist())
     if not roles <= set(gcfg.roles):
         raise SystemExit(f"windows carry split labels {sorted(roles)}; only {gcfg.roles} allowed")
+    # relabel every window (before --limit) with the current split code and the pool's
+    # own last observed day and history end; any difference is refused
+    psplit = pman.get("split", {})
+    if not psplit.get("last_fully_observed_date_utc") or "history_end_utc" not in psplit:
+        raise SystemExit(f"{pool_manifest} records no last observed day or history end")
+    label_check = generation.check_window_labels(
+        windows, load_split_config(REPO / "config" / "splits.toml"),
+        psplit["last_fully_observed_date_utc"], psplit["history_end_utc"])
+    if args.limit is not None:
+        windows = windows.slice(0, args.limit)
     dt_s = residuals.horizon_grid(rcfg)
     sw = parse_spaceweather(args.space_weather)
     epochs = windows.column("epoch_tt_s").to_numpy()
@@ -159,6 +182,7 @@ def main(argv=None) -> int:
         "sampling_seed": wman.get("seed"),
         "configs_sha256": configs,
         "pool_configs_sha256": pman["configs_sha256"],
+        "label_check": label_check,
         "truth": {
             "config_path": str(args.truth_config.resolve()),
             "settings": dataclasses.asdict(tcfg),

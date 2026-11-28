@@ -71,7 +71,7 @@ def gcfg():
 
 
 def test_generation_config_is_approved_and_has_the_decided_stages(gcfg):
-    assert gcfg.status == "approved 2026-11-25"
+    assert gcfg.status == "approved 2026-11-25; dev_time_share approved 2026-11-28"
     assert gcfg.fit_rms_flag_m == 1000.0
     assert gcfg.stage_windows == {"pilot": 5000, "first_batch": 50000, "ceiling": 300000}
     assert gcfg.roles == ("train", "dev", "dev_time")
@@ -970,6 +970,327 @@ def test_code_provenance_counts_untracked_files_and_digests_changes(tmp_path):
     (tmp_path / "src" / "a.py").write_text("x = 2\n")
     p2 = G.code_provenance(tmp_path)
     assert p2["dirty"] is True and p2["commit"] == p0["commit"]
+
+
+# ----------------------------------------------------------------- what the plan can't miss
+# Each case a review found accepted on resume, or unchecked at the start, is a refusal.
+
+
+def _git(repo, *a):
+    import subprocess
+
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c",
+                           "user.email=t@example.invalid", *a], check=True,
+                          capture_output=True, text=True).stdout
+
+
+def _tiny_repo(path):
+    """A clean git repo with one tracked file under src/."""
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q")
+    (path / "src").mkdir()
+    (path / "src" / "a.py").write_text("x = 1\n")
+    _git(path, "add", "src/a.py")
+    _git(path, "commit", "-q", "-m", "init")
+    return path
+
+
+def test_code_provenance_refuses_when_git_gives_no_answer(tmp_path, monkeypatch):
+    # a tree without .git (an export): no repository above it either
+    tree = tmp_path / "export"
+    (tree / "src").mkdir(parents=True)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    with pytest.raises(G.ProvenanceError, match="failed"):
+        G.code_provenance(tree)
+    # GIT_DIR pointing nowhere, on the real checkout
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nowhere"))
+    with pytest.raises(G.ProvenanceError, match="can't be pinned"):
+        G.code_provenance()
+
+
+def test_code_provenance_refuses_flagged_files(tmp_path):
+    repo = _tiny_repo(tmp_path / "r")
+    assert G.code_provenance(repo)["commit"]
+    _git(repo, "update-index", "--skip-worktree", "src/a.py")
+    with pytest.raises(G.ProvenanceError, match="skip-worktree"):
+        G.code_provenance(repo)
+    _git(repo, "update-index", "--no-skip-worktree", "src/a.py")
+    _git(repo, "update-index", "--assume-unchanged", "src/a.py")
+    with pytest.raises(G.ProvenanceError, match="assume-unchanged"):
+        G.code_provenance(repo)
+    _git(repo, "update-index", "--no-assume-unchanged", "src/a.py")
+    assert G.code_provenance(repo)["dirty"] is False
+
+
+def test_run_refuses_when_git_gives_no_answer(tmp_path, elsets, sw, rcfg, gcfg, monkeypatch):
+    """Git failing on the first call: refused before the run directory exists."""
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nowhere"))
+    with pytest.raises(G.ProvenanceError):
+        _run(tmp_path, elsets, sw, rcfg, gcfg)
+    assert not (tmp_path / "run").exists()
+
+
+def test_resume_refuses_when_git_gives_no_answer(tmp_path, elsets, sw, rcfg, gcfg, monkeypatch):
+    """The review's case: a source edit while git answers on neither call was accepted.
+
+    Now the first call already refuses (above); here git fails only on the resume.
+    """
+    msg = _resume_changed_raising(
+        tmp_path, elsets, sw, rcfg, gcfg, G.ProvenanceError,
+        before_resume=lambda: monkeypatch.setenv("GIT_DIR", str(tmp_path / "nowhere")))
+    assert "can't be pinned" in msg
+
+
+def _resume_changed_raising(tmp_path, elsets, sw, rcfg, gcfg, exc_type, before_resume,
+                            **changes):
+    """Like :func:`_resume_changed`, for a refusal of another exception type."""
+    w, dt, _, _ = _run(tmp_path, elsets, sw, rcfg, gcfg)
+    (tmp_path / "run" / "chunk_00002.done.json").unlink()
+    before_resume()
+    with pytest.raises(exc_type) as exc:
+        _run(tmp_path, elsets, sw, rcfg, gcfg, windows=w, dt=dt, **changes)
+    assert not (tmp_path / "run" / "chunk_00002.done.json").exists()
+    return str(exc.value)
+
+
+@pytest.mark.parametrize("hide", ["skip-worktree", "no-git"])
+def test_resume_refuses_a_hidden_or_unpinnable_code_change(tmp_path, elsets, sw, rcfg, gcfg,
+                                                           monkeypatch, hide):
+    """A run pinned on a small repo; then an edit git is told to ignore, or `.git` removed."""
+    import functools
+    import shutil
+
+    repo = _tiny_repo(tmp_path / "code")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setattr(G, "code_provenance", functools.partial(G.code_provenance, repo))
+
+    def change():
+        if hide == "skip-worktree":
+            _git(repo, "update-index", "--skip-worktree", "src/a.py")
+        else:
+            shutil.rmtree(repo / ".git")
+        (repo / "src" / "a.py").write_text("x = 2\n")
+
+    msg = _resume_changed_raising(tmp_path, elsets, sw, rcfg, gcfg, G.ProvenanceError,
+                                  before_resume=change)
+    assert ("skip-worktree" in msg) if hide == "skip-worktree" else ("failed" in msg)
+
+
+def test_environment_provenance_pins_versions_and_the_eop_table():
+    env = G.environment_provenance()
+    assert set(env["packages"]) == set(G.ENVIRONMENT_PACKAGES)
+    assert env["packages"]["numpy"] == np.__version__
+    assert env["packages"]["pyarrow"] == pa.__version__
+    assert env["python"]["version"].count(".") == 2
+    assert set(env["orekit_stack"]) == {"orekit-jpype", "jpype1", "jdk4py", "orekitdata"}
+    assert env["eop"] == F.eop_provenance()
+    json.dumps(env)  # plan-ready
+
+
+def test_run_plan_pins_the_environment_and_space_weather(tmp_path, elsets, sw, rcfg, gcfg):
+    _, _, _, man = _run(tmp_path, elsets, sw, rcfg, gcfg)
+    assert man["plan"]["environment"] == G.environment_provenance()
+    assert man["plan"]["space_weather_parsed_sha256"] == G.space_weather_sha256(sw)
+    assert man["plan"]["code"]["commit"]
+
+
+@pytest.mark.parametrize("what", ["orekit_stack", "package"])
+def test_resume_refuses_another_environment(tmp_path, elsets, sw, rcfg, gcfg, monkeypatch, what):
+    from importlib import metadata
+
+    from orbit_correction import truth_prop as T
+
+    def change():
+        if what == "orekit_stack":  # the review's simulation: other Orekit stack versions
+            monkeypatch.setattr(T, "orekit_provenance", lambda: {
+                "orekit-jpype": "99.0", "jpype1": "9", "jdk4py": "9",
+                "orekitdata": "0+untagged.107.g2d6edc9"})
+        else:  # another numpy than the plan recorded
+            real = metadata.version
+            monkeypatch.setattr(metadata, "version",
+                                lambda n: "0.0.1" if n == "numpy" else real(n))
+
+    assert "'environment'" in _resume_changed(tmp_path, elsets, sw, rcfg, gcfg,
+                                              before_resume=change)
+
+
+def test_space_weather_digest_sees_one_value(sw):
+    d = G.space_weather_sha256(sw)
+    assert G.space_weather_sha256(parse_spaceweather(
+        FIXTURES / "sw_celestrak_2024_extract.txt")) == d
+    name = "f107_obs"
+    vals = sw.scalars[name].copy()
+    vals[100] += 0.1
+    sw2 = dataclasses.replace(sw, scalars={**sw.scalars, name: vals})
+    assert G.space_weather_sha256(sw2) != d
+    ap = sw.ap.copy()
+    ap[5, 3] += 1
+    assert G.space_weather_sha256(dataclasses.replace(sw, ap=ap)) != d
+
+
+def test_resume_refuses_other_space_weather_values(tmp_path, elsets, sw, rcfg, gcfg):
+    """The review's library-level case: same plan_extra, changed parsed values."""
+    vals = sw.scalars["f107_obs"].copy()
+    vals[np.isfinite(vals)] += 1.0
+    sw2 = dataclasses.replace(sw, scalars={**sw.scalars, "f107_obs": vals})
+    w, dt, _, _ = _run(tmp_path, elsets, sw, rcfg, gcfg)
+    (tmp_path / "run" / "chunk_00002.done.json").unlink()
+    with pytest.raises(ValueError, match="space_weather_parsed_sha256"):
+        _run(tmp_path, elsets, sw2, rcfg, gcfg, windows=w, dt=dt)
+    assert not (tmp_path / "run" / "chunk_00002.done.json").exists()
+
+
+def test_check_same_checkout(tmp_path):
+    G.check_same_checkout(REPO)
+    G.check_same_checkout(G.REPO / "scripts" / "..")
+    with pytest.raises(G.ProvenanceError, match="imported from"):
+        G.check_same_checkout(tmp_path)
+
+
+def test_script_from_another_checkout_is_refused(tmp_path):
+    """The review's case: the script from one checkout, the package from another."""
+    import shutil
+    import subprocess
+    import sys
+
+    other = tmp_path / "other_checkout"
+    (other / "scripts").mkdir(parents=True)
+    shutil.copy(REPO / "scripts" / "generate_residuals.py", other / "scripts")
+    out = tmp_path / "out"
+    r = subprocess.run([sys.executable, str(other / "scripts" / "generate_residuals.py"),
+                        "--windows", str(tmp_path / "w.parquet"), "--space-weather",
+                        str(FIXTURES / "sw_celestrak_2024_extract.txt"), "--out-root",
+                        str(out), "--run-id", "x"], capture_output=True, text=True)
+    assert r.returncode != 0
+    assert "ProvenanceError" in r.stderr and "imported from" in r.stderr
+    assert not out.exists()
+
+
+SPLITS_TOML = REPO / "config" / "splits.toml"
+LAST_OBS, HISTORY_END = "2026-11-22", "2026-01-01T00:00:00"
+
+
+def _labeled_windows(elsets):
+    """15 windows on the fixture's five train-role objects, labeled by the split code.
+
+    Epochs between the 2024 block's embargo end (2024-08-11) and the cutoff embargo
+    (2024-11-21), inside the fixture's observed space weather.
+    """
+    from orbit_correction import splits
+
+    rows = []
+    for e in ("2024-08-20T00:00:00", "2024-09-10T00:00:00", "2024-10-01T00:00:00"):
+        for n in (44714, 19548, 44753, 902, 44058):
+            rows.append(_one(elsets, n, e).to_pylist()[0])
+    t = pa.Table.from_pylist(rows, schema=elsets.schema)
+    t, _, _ = G.label_pool(t, splits.load_split_config(SPLITS_TOML), LAST_OBS, HISTORY_END)
+    assert set(t.column("split").to_pylist()) == {"train"}
+    t = t.append_column("window_index", pa.array(np.arange(t.num_rows), type=pa.int64()))
+    return t.append_column("start_round", pa.array([1] * t.num_rows, type=pa.int64()))
+
+
+def test_check_window_labels_relabels_with_the_current_code(elsets, monkeypatch):
+    from orbit_correction import splits
+
+    cfg = splits.load_split_config(SPLITS_TOML)
+    w = _labeled_windows(elsets)
+    assert G.check_window_labels(w, cfg, LAST_OBS, HISTORY_END)["n_differ"] == 0
+    # a stored label that is wrong
+    bad = _set(w, "split", ["dev"] + w.column("split").to_pylist()[1:])
+    with pytest.raises(ValueError, match="1 of 15 windows"):
+        G.check_window_labels(bad, cfg, LAST_OBS, HISTORY_END)
+    # the review's case: the split code changes, the config doesn't
+    real = splits.assign_split_labels
+
+    def changed_rule(*a, **k):
+        out = real(*a, **k)
+        out[3] = "excluded"
+        return out
+
+    monkeypatch.setattr(splits, "assign_split_labels", changed_rule)
+    with pytest.raises(ValueError, match="current split code"):
+        G.check_window_labels(w, cfg, LAST_OBS, HISTORY_END)
+
+
+def _script_inputs(tmp_path, windows):
+    """windows.parquet, its manifest and a pool manifest the script accepts."""
+    d = tmp_path / "windows"
+    d.mkdir(parents=True, exist_ok=True)
+    wpath = d / "windows.parquet"
+    pq.write_table(windows, wpath)
+    pool_man = tmp_path / "pool_manifest.json"
+    pool_man.write_text(json.dumps({
+        "configs_sha256": {
+            "catalog_filters.toml": G.file_sha256(REPO / "config" / "catalog_filters.toml"),
+            "splits.toml": G.file_sha256(SPLITS_TOML)},
+        "split": {"last_fully_observed_date_utc": LAST_OBS, "history_end_utc": HISTORY_END},
+    }))
+    (d / "windows_manifest.json").write_text(json.dumps({
+        "windows_sha256": G.file_sha256(wpath), "seed": 1,
+        "pool_manifest_path": str(pool_man), "pool_manifest_sha256": G.file_sha256(pool_man)}))
+    return wpath
+
+
+@pytest.fixture
+def script(monkeypatch):
+    """scripts/generate_residuals.py with a stand-in truth pool (no JVM)."""
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "generate_residuals_under_test", REPO / "scripts" / "generate_residuals.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    state = {}
+
+    class Pool:
+        def __init__(self, tcfg, copy, workers):
+            state["copy"] = copy
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *e):
+            return False
+
+        def run(self, jobs):
+            return state["fake"](jobs)
+
+        def restart(self):
+            pass
+
+    monkeypatch.setattr(G, "TruthWorkerPool", Pool)
+    monkeypatch.setattr(sys, "argv", ["generate_residuals.py"])
+    return mod, state
+
+
+def test_script_runs_resumes_and_refuses_relabeled_windows(tmp_path, elsets, rcfg, script):
+    mod, state = script
+    w = _labeled_windows(elsets)
+    wpath = _script_inputs(tmp_path / "ok", w)
+    state["fake"] = FakeTruth(w, R.horizon_grid(rcfg))
+    argv = ["--windows", str(wpath), "--space-weather",
+            str(FIXTURES / "sw_celestrak_2024_extract.txt"), "--out-root", str(tmp_path / "runs"),
+            "--run-id", "ok", "--chunk-windows", "5", "--workers", "1"]
+    assert mod.main(argv) == 0
+    run = tmp_path / "runs" / "ok"
+    man = json.loads((run / "run_manifest.json").read_text())
+    assert man["n_windows"] == 15 and man["n_chunks"] == 3
+    assert man["label_check"]["n_differ"] == 0 and man["label_check"]["n_windows"] == 15
+    plan = man["plan"]
+    assert plan["code"]["commit"] and plan["environment"] == G.environment_provenance()
+    assert plan["space_weather_parsed_sha256"] == G.space_weather_sha256(
+        parse_spaceweather(FIXTURES / "sw_celestrak_2024_extract.txt"))
+    calls = state["fake"].calls
+    assert mod.main(argv) == 0  # a clean resume: nothing new
+    assert state["fake"].calls == calls
+    # one wrong stored label: refused before the run directory is made
+    bad = _set(w, "split", w.column("split").to_pylist()[:-1] + ["dev"])
+    bpath = _script_inputs(tmp_path / "bad", bad)
+    with pytest.raises(ValueError, match="current split code"):
+        mod.main([*argv[:1], str(bpath), *argv[2:5], str(tmp_path / "runs_bad"), "--run-id",
+                  "bad"])
+    assert not (tmp_path / "runs_bad").exists()
 
 
 def test_below_floor_start_makes_no_truth_job(tmp_path, elsets, sw, rcfg, gcfg):
