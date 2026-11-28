@@ -28,14 +28,29 @@ How it works
    object role       start < cutoff             start >= cutoff
    ================  =========================  ============================
    held out          ``reserved_object``        ``test``
-   train / dev       ``train`` / ``dev``, or    ``reserved_time``
+   train / dev       ``train`` / ``dev`` /      ``reserved_time``
+                     ``dev_time``, or
                      ``excluded`` (see below)
    ================  =========================  ============================
 
-   A training or dev row is ``excluded`` if its window reaches past the cutoff
-   (so no training target lies at or after the cutoff), or if its window
-   overlaps a validation event's exclusion window.
-3. **Data end.** A row of *any* role is ``excluded`` if its window ends later
+   A training or dev row is ``excluded`` if its window ends less than
+   ``embargo_before_days`` (41) before the cutoff (so no training target lies
+   at or after the cutoff, or depends on flux observed after it), or if its
+   window overlaps a validation event's exclusion window.
+3. **Time blocks** (decided 2026-11-28). A few blocks of the training period are
+   held out in time as well: a dev object's window lying wholly inside a block
+   is ``dev_time`` (held out by object and by time), and a train object's window
+   inside a block is ``excluded``. Around each block is an embargo: a train or
+   dev window must end at least ``embargo_before_days`` before the block starts
+   and start at least ``embargo_after_days`` after it ends, unless it lies
+   wholly inside it; otherwise it is ``excluded``. Both are 41 days, because a
+   truth target at an instant depends on observed F10.7 up to 41 days after it
+   (Orekit's centred 81-day mean, read for the instant's day and the next) and
+   up to 40 days before it (40.25 days with the fitted start's 0.25-day span).
+   So no training target depends on flux observed inside a block, and no
+   ``dev_time`` window shares a date with a training window. Other dev windows
+   stay ``dev`` (held out by object only).
+4. **Data end.** A row of *any* role is ``excluded`` if its window ends later
    than ``truth_data_end_margin_days`` (41) before the end of the last fully
    observed space-weather day. Past that day the file holds only forecasts, and
    the truth propagator's NRLMSISE-00 input is the *centred* 81-day F10.7 mean
@@ -49,7 +64,11 @@ How it works
 What the labels allow
 ---------------------
 * ``train`` rows are the only rows a model is fitted on.
-* ``dev`` rows are for development evaluation (tuning, model choice).
+* ``dev`` rows are for development evaluation (tuning, model choice): unseen
+  objects on dates training also covers.
+* ``dev_time`` rows are development evaluation held out by object and by time:
+  unseen objects in time blocks no training window comes near. They are the
+  development stand-in for the test condition (unseen objects at unseen dates).
 * ``test`` rows are the held-out evaluation set, left unexamined until a
   confirmatory run.
 * ``reserved_object`` and ``reserved_time`` rows enter **neither training nor
@@ -93,6 +112,33 @@ class ValidationEvent:
 
 
 @dataclass(frozen=True)
+class TimeBlock:
+    """A block of the training period held out in time (``dev_time``; decided 2026-11-28).
+
+    Attributes:
+        phase: the solar phase the block stands for (``"declining"``, ...).
+        phase_start_utc, phase_end_utc: that phase's span, ISO UTC, end exclusive
+            (the block rule picks a quarter from it; see ``config/splits.toml``).
+        start_utc, end_utc: the block, ISO UTC, end exclusive. A window lies wholly
+            inside when ``start_utc <= window start`` and ``window end <= end_utc``.
+    """
+
+    phase: str
+    phase_start_utc: str
+    phase_end_utc: str
+    start_utc: str
+    end_utc: str
+
+    @property
+    def start_tt_s(self) -> float:
+        return float(utc_to_tt_seconds(self.start_utc))
+
+    @property
+    def end_tt_s(self) -> float:
+        return float(utc_to_tt_seconds(self.end_utc))
+
+
+@dataclass(frozen=True)
 class SplitConfig:
     """Split parameters. Values are instruments; see ``config/splits.toml``.
 
@@ -112,6 +158,13 @@ class SplitConfig:
         truth_data_end_margin_days: windows must end at least this many days
             before the end of the last fully observed space-weather day.
         validation_events: the events, for the exclusion rule and the record.
+        time_blocks: the blocks held out in time (``dev_time``), sorted, disjoint,
+            ending before the cutoff. Empty: no time-held-out development set.
+        embargo_before_days: train and dev windows end at least this long before a
+            block starts and before the cutoff (whole UTC days for the integer part).
+            0 keeps only the rule that windows end by the cutoff.
+        embargo_after_days: train and dev windows start at least this long after a
+            block ends.
     """
 
     status: str
@@ -125,6 +178,9 @@ class SplitConfig:
     event_exclusion_days_after: float
     truth_data_end_margin_days: float
     validation_events: tuple[ValidationEvent, ...]
+    time_blocks: tuple[TimeBlock, ...] = ()
+    embargo_before_days: float = 0.0
+    embargo_after_days: float = 0.0
 
     def __post_init__(self) -> None:
         for name in ("heldout_object_fraction", "dev_object_fraction"):
@@ -137,6 +193,18 @@ class SplitConfig:
             raise ValueError("event exclusion widths must be >= 0")
         if self.truth_data_end_margin_days < 0:
             raise ValueError("truth_data_end_margin_days must be >= 0")
+        if self.embargo_before_days < 0 or self.embargo_after_days < 0:
+            raise ValueError("embargo_before_days and embargo_after_days must be >= 0")
+        prev_end = -np.inf
+        for b in self.time_blocks:
+            lo, hi = b.start_tt_s, b.end_tt_s
+            if not lo < hi:
+                raise ValueError(f"time block {b.phase!r}: start must be before end")
+            if lo < prev_end:
+                raise ValueError(f"time block {b.phase!r}: blocks must be sorted and disjoint")
+            if hi > self.time_cutoff_tt_s:
+                raise ValueError(f"time block {b.phase!r} ends after the time cutoff")
+            prev_end = hi
         missing = {i for e in self.validation_events for i in e.norad_ids} - set(
             self.forced_heldout_norad_ids
         )
@@ -149,15 +217,25 @@ class SplitConfig:
 
 
 def load_split_config(path: str | Path) -> SplitConfig:
-    """Read ``[splits]`` and its ``[[splits.validation_events]]`` from a TOML file."""
+    """Read ``[splits]``, its ``[[splits.validation_events]]`` and ``[[splits.time_blocks]]``.
+
+    The embargo values and the time blocks must be stated in the file (an empty
+    ``time_blocks`` list is allowed only if written out), so leaving them out by
+    accident can't turn the rule off.
+    """
     with open(path, "rb") as f:
         raw = dict(tomllib.load(f)["splits"])
+    missing = [k for k in ("embargo_before_days", "embargo_after_days", "time_blocks")
+               if k not in raw]
+    if missing:
+        raise ValueError(f"{path}: [splits] must state {missing}")
     events = tuple(
         ValidationEvent(e["name"], e["tca_utc"], tuple(int(i) for i in e["norad_ids"]))
         for e in raw.pop("validation_events", [])
     )
+    blocks = tuple(TimeBlock(**b) for b in raw.pop("time_blocks"))
     raw["forced_heldout_norad_ids"] = tuple(int(i) for i in raw["forced_heldout_norad_ids"])
-    return SplitConfig(validation_events=events, **raw)
+    return SplitConfig(validation_events=events, time_blocks=blocks, **raw)
 
 
 # --------------------------------------------------------------------------------------
@@ -198,6 +276,18 @@ def data_end_tt_s(last_observed_date_utc: str) -> float:
     """End of the last fully observed space-weather day (next 00:00 UTC), in TT seconds."""
     day = np.datetime64(last_observed_date_utc, "D") + np.timedelta64(1, "D")
     return float(utc_to_tt_seconds(f"{day}T00:00:00"))
+
+
+def utc_shift_tt_s(utc_iso: str, days: float) -> float:
+    """``utc_iso`` shifted by ``days``, in TT seconds: whole days in UTC, the rest in seconds.
+
+    Whole days are counted on the UTC calendar, so a leap second inside the shift
+    doesn't move the result off midnight; the fractional part is added in SI
+    seconds. ``days`` may be negative.
+    """
+    whole = int(np.floor(days))
+    t = np.datetime64(utc_iso, "us") + np.timedelta64(whole, "D")
+    return float(utc_to_tt_seconds(str(t))) + (days - whole) * _DAY_S
 
 
 def latest_window_end_tt_s(last_observed_date_utc: str, cfg: SplitConfig) -> float:
@@ -245,12 +335,22 @@ def assign_split_labels(
     end = start + cfg.max_horizon_days * _DAY_S
     after = start >= cutoff
 
+    # train and dev windows end by the cutoff, and embargo_before_days before it
     crosses = (~after) & (end > cutoff)
+    cutoff_embargo = end > utc_shift_tt_s(cfg.time_cutoff_utc, -cfg.embargo_before_days)
     near_event = np.zeros(ids.shape, dtype=bool)
     for ev in cfg.validation_events:
         lo = ev.tca_tt_s - cfg.event_exclusion_days_before * _DAY_S
         hi = ev.tca_tt_s + cfg.event_exclusion_days_after * _DAY_S
         near_event |= (start <= hi) & (end >= lo)
+    # time blocks: wholly inside, or overlapping (start - before, end + after)
+    inside_block = np.zeros(ids.shape, dtype=bool)
+    near_block = np.zeros(ids.shape, dtype=bool)
+    for b in cfg.time_blocks:
+        lo = utc_shift_tt_s(b.start_utc, -cfg.embargo_before_days)
+        hi = utc_shift_tt_s(b.end_utc, cfg.embargo_after_days)
+        inside_block |= (start >= b.start_tt_s) & (end <= b.end_tt_s)
+        near_block |= (end > lo) & (start < hi)
 
     labels = np.empty(ids.shape, dtype=object)
     held = role == "heldout"
@@ -259,7 +359,10 @@ def assign_split_labels(
     labels[~held & after] = "reserved_time"
     trainable = ~held & ~after
     labels[trainable] = role[trainable]
-    labels[trainable & (crosses | near_event)] = "excluded"
+    dev_time = trainable & (role == "dev") & inside_block
+    labels[dev_time] = "dev_time"
+    labels[trainable & near_block & ~dev_time] = "excluded"
+    labels[trainable & (crosses | cutoff_embargo | near_event)] = "excluded"
     labels[end > latest_window_end_tt_s(last_observed_date_utc, cfg)] = "excluded"
     assert set(labels.tolist()) <= set(SPLIT_LABELS)
     return labels
