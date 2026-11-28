@@ -6,8 +6,9 @@
         --out data/derived/windows/first_batch
 
 Uses :func:`orbit_correction.generation.sample_windows` with ``config/generation.toml``
-(train and dev rows only; starts at element-set epochs at least 7 days apart per
-object; one start per object before any gets a second; seeded). The stage's target
+(train, dev and dev_time rows only, dev_time to its share of the stage; starts at
+element-set epochs at least 7 days apart per object; one start per object before any
+gets a second, per stream; seeded). The stage's target
 count comes from ``[generation.stages]``; ``--n`` overrides it.
 
 Writes into ``--out``:
@@ -16,9 +17,10 @@ Writes into ``--out``:
   ``window_index``, ``start_round``, ``draw``), in sample order.
 * ``windows_dailyap.parquet``: the daily-Ap sensitivity subsample (the same windows,
   ``dailyap_windows`` of them).
-* ``windows_manifest.json``: the pool manifest's hash, config hashes, the seed and the
-  coverage of the sample by year, altitude band, solar-activity bin, eccentricity bin
-  and split, plus starts per object and windows per round. Labels and counts only.
+* ``windows_manifest.json``: the pool manifest's path and hash, config hashes, the seed
+  and the coverage of the sample by year, altitude band, solar-activity bin,
+  eccentricity bin and split, plus starts per object and windows per round (per
+  stream). Labels and counts only.
 """
 
 from __future__ import annotations
@@ -105,8 +107,17 @@ def main(argv=None) -> int:
         "max_start_round": int(windows.column("start_round").to_numpy().max()),
         "windows_per_round": {str(k): v for k, v in sorted(
             Counter(windows.column("start_round").to_pylist()).items())},
+        "windows_per_round_by_stream": {
+            stream: {str(k): v for k, v in sorted(Counter(
+                r for r, lab in zip(windows.column("start_round").to_pylist(),
+                                    windows.column("split").to_pylist(), strict=True)
+                if (lab == "dev_time") == (stream == "dev_time")).items())}
+            for stream in ("train_dev", "dev_time")},
+        "dev_time_share": gcfg.dev_time_share,
+        "roles": list(gcfg.roles),
         "seed": gcfg.seed,
         "generation_status": gcfg.status,
+        "pool_manifest_path": str((args.pool_dir / "pool_manifest.json").resolve()),
         "pool_manifest_sha256": generation.file_sha256(args.pool_dir / "pool_manifest.json"),
         "configs_sha256": {
             "generation.toml": generation.file_sha256(args.config),

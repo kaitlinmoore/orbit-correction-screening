@@ -30,9 +30,11 @@ time: every catalog filter rule is per object.
 
 ``extract_manifest.jsonl`` gets one entry per input file: size, SHA-256, members, the
 read counts (lines, TLEs, bad pairs with examples, no-checksum pairs, trailing
-backslashes, stray lines, other objects, epochs outside the span, kept) and every
-TLE's epoch coverage by day. An input whose entry matches its current SHA-256 and whose
-outputs exist is skipped, so a rerun only does new files.
+backslashes, stray lines, other objects, epochs outside the span, kept), every
+TLE's epoch coverage by day, and the SHA-256 of each output file (``outputs_sha256``,
+from 2026-11-28; ``build_pool.py`` checks the files it reads against it). An input
+whose entry matches its current SHA-256 and whose outputs exist (with their recorded
+hashes, where recorded) is skipped, so a rerun only does new files.
 
 Space-Track data stays in ``data/`` (gitignored) and is never committed.
 """
@@ -139,6 +141,7 @@ def extract_one(path: Path, want: set[int], start: str, end: str, out_dir: Path,
         tmp.replace(f)
         written.append(str(f.relative_to(out_dir)))
     return {
+        "outputs_sha256": {o: generation.file_sha256(out_dir / o) for o in written},
         "lines": stats.lines, "tles": stats.tles, "bad": stats.bad,
         "no_checksum": stats.no_checksum, "trailing_backslash": stats.trailing_backslash,
         "stray_lines": stats.stray_lines, "other_objects": stats.skipped_id,
@@ -181,7 +184,9 @@ def main(argv=None) -> int:
         prev = done.get(path.name)
         if (prev and prev["sha256"] == sha and prev["buckets"] == args.buckets
                 and prev["span"] == [args.start, args.end]
-                and all((args.out_dir / o).exists() for o in prev["outputs"])):
+                and all((args.out_dir / o).exists() for o in prev["outputs"])
+                and all(generation.file_sha256(args.out_dir / o) == h
+                        for o, h in prev.get("outputs_sha256", {}).items())):
             print(f"skip (done) {path.name}")
             continue
         todo.append((path, sha))

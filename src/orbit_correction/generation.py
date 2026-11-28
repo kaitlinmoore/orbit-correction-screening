@@ -473,6 +473,10 @@ REPO = Path(__file__).resolve().parents[2]
 CONFIG_PATH = REPO / "config" / "generation.toml"
 _DAY_S = 86400.0
 
+#: Split labels a generation run accepts: training and the two development sets.
+#: Test-role, reserved and excluded windows are refused by :func:`run_generation`.
+RUN_LABELS = ("train", "dev", "dev_time")
+
 
 @dataclass(frozen=True)
 class GenerationConfig:
@@ -481,7 +485,10 @@ class GenerationConfig:
     Attributes:
         status: approval status of the values.
         seed: seed of every draw in sampling (starts, object order, the daily-Ap subsample).
-        roles: split labels windows are drawn from (train and dev; never test).
+        roles: split labels windows are drawn from (train, dev and dev_time; never test).
+        dev_time_share: share of each stage drawn from ``dev_time`` windows (the
+            time-held-out development set); the rest come from the other roles. Must
+            be positive exactly when ``dev_time`` is in ``roles``.
         min_start_spacing_days: an object's starts are at least this far apart.
         max_starts_per_object: cap on starts per object over all stages.
         stage_windows: stage name -> target window count (pilot, first_batch, ceiling).
@@ -504,11 +511,17 @@ class GenerationConfig:
     dailyap_windows: int
     eccentricity_edges: tuple[float, ...]
     fit_rms_flag_m: float = 1000.0
+    dev_time_share: float = 0.0
 
     def __post_init__(self) -> None:
-        bad = set(self.roles) - {"train", "dev"}
-        if bad or not self.roles:
-            raise ValueError(f"roles must be train and/or dev, got {self.roles}")
+        bad = set(self.roles) - set(RUN_LABELS)
+        if bad or not set(self.roles) - {"dev_time"}:
+            raise ValueError(f"roles must be among {RUN_LABELS} with train or dev, got "
+                             f"{self.roles}")
+        if not 0.0 <= self.dev_time_share < 1.0:
+            raise ValueError("dev_time_share must be in [0, 1)")
+        if ("dev_time" in self.roles) != (self.dev_time_share > 0):
+            raise ValueError("dev_time_share must be positive exactly when dev_time is in roles")
         if self.min_start_spacing_days < 7.0:
             raise ValueError("min_start_spacing_days must be at least 7 (decision 3(c))")
         if self.max_starts_per_object < 1 or self.chunk_windows < 1 or self.n_workers < 1:
@@ -540,6 +553,7 @@ def load_generation_config(path: str | Path = CONFIG_PATH) -> GenerationConfig:
         dailyap_windows=int(r["dailyap_windows"]),
         eccentricity_edges=tuple(float(x) for x in c["eccentricity_edges"]),
         fit_rms_flag_m=float(flags.get("fit_rms_flag_m", 1000.0)),
+        dev_time_share=float(s.get("dev_time_share", 0.0)),
     )
 
 
@@ -925,24 +939,42 @@ def _draws(seed: int, salt: str, keys) -> np.ndarray:
     return out
 
 
+def _time_share_count(n: int, share: float) -> int:
+    """dev_time windows among the first ``n`` of a sample: ``floor(n * share)``, exactly.
+
+    The share is read as the decimal it is written as (0.1 is 1/10), so the count has
+    no floating-point rounding: 5,000 of 50,000 at 0.1.
+    """
+    from fractions import Fraction
+
+    f = Fraction(repr(float(share))).limit_denominator(10**9)
+    return (n * f.numerator) // f.denominator
+
+
 def sample_windows(labeled, cfg: GenerationConfig, n_windows: int | None = None):
     """Choose window starts from a labeled pool (v1: starts at element-set epochs).
 
-    The rule (approved 2026-11-25, ``config/generation.toml``):
+    The rule (approved 2026-11-25; the dev_time stream added 2026-11-28,
+    ``config/generation.toml``):
 
     1. **Eligible starts**: element sets whose split label is in ``cfg.roles`` (train,
-       dev). Test-role and reserved rows are never drawn.
-    2. **Per object**: its eligible epochs are visited in the order of a seeded hash
-       draw on ``(object, epoch)``, which is a uniform random order; a start is
-       accepted if it is at least ``min_start_spacing_days`` from every start already
-       accepted for that object, up to ``max_starts_per_object``. The result is that
-       object's start list, in acceptance order.
-    3. **Across objects**: round k takes the k-th start of every object that has one,
-       objects in the order of a seeded draw on the object. Rounds are concatenated
-       and the first ``n_windows`` are the sample. So every object gets one start
-       before any gets two (many distinct objects before many starts per object), and
-       a smaller stage is the first part of a larger one: the pilot's windows are the
-       first windows of the first batch.
+       dev, dev_time). Test-role, reserved and excluded rows are never drawn.
+    2. **Per object**: its eligible epochs (all its labels together) are visited in the
+       order of a seeded hash draw on ``(object, epoch)``, which is a uniform random
+       order; a start is accepted if it is at least ``min_start_spacing_days`` from
+       every start already accepted for that object, up to ``max_starts_per_object``.
+       The result is that object's start list, in acceptance order.
+    3. **Two streams**: the ``dev_time`` starts, and all the others. In each stream,
+       round k takes the k-th start of that stream of every object that has one,
+       objects in the order of a seeded draw on the object; rounds are concatenated.
+       So every object gets one start before any gets two (many distinct objects
+       before many starts per object).
+    4. **Merge**: position i of the sample (0, 1, ...) is a dev_time window when
+       ``floor((i + 1) * share) > floor(i * share)`` (``share = cfg.dev_time_share``),
+       so the first n windows hold exactly ``floor(n * share)`` dev_time windows, spread
+       evenly through the sample, and a smaller stage is the first part of a larger
+       one (the same windows in the same order). With no dev_time share there is one
+       stream, as before 2026-11-28.
 
     Uniform over an object's *element sets* means periods with more element sets per
     day (better tracking) get proportionally more starts; the coverage report shows
@@ -951,12 +983,17 @@ def sample_windows(labeled, cfg: GenerationConfig, n_windows: int | None = None)
     Args:
         labeled: :func:`label_pool` output (must have ``split``).
         cfg: the generation config.
-        n_windows: how many to return (None: every accepted start).
+        n_windows: how many to return (None: every accepted start; the two streams
+            follow the merge pattern until one runs out, then the rest of the other).
 
     Returns:
         The chosen rows (all pool columns), in sample order, with added columns
         ``window_index`` (0, 1, ...: position in the sample order), ``start_round``
-        (1 for an object's first start) and ``draw`` (the start's hash draw).
+        (1 for an object's first start in its stream) and ``draw`` (the start's hash
+        draw).
+
+    Raises:
+        ValueError: if either stream has fewer starts than ``n_windows`` needs from it.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -965,6 +1002,7 @@ def sample_windows(labeled, cfg: GenerationConfig, n_windows: int | None = None)
     elig = labeled.filter(mask)
     ids = elig.column("norad_id").to_numpy()
     t = elig.column("epoch_tt_s").to_numpy()
+    is_time = np.asarray(pc.equal(elig.column("split"), "dev_time").to_numpy(), dtype=bool)
     draw = _draws(cfg.seed, "start", [f"{i}:{x!r}" for i, x in zip(ids, t, strict=True)])
     spacing = cfg.min_start_spacing_days * _DAY_S
 
@@ -980,22 +1018,46 @@ def sample_windows(labeled, cfg: GenerationConfig, n_windows: int | None = None)
     objs = np.array(sorted(per_obj), dtype=np.int64)
     obj_draw = _draws(cfg.seed, "object", [int(o) for o in objs])
     obj_order = objs[np.argsort(obj_draw, kind="stable")]
-    chosen: list[int] = []
-    rounds: list[int] = []
-    for r in range(cfg.max_starts_per_object):
-        added = False
-        for o in obj_order:
-            acc = per_obj[int(o)]
-            if r < len(acc):
-                chosen.append(acc[r])
-                rounds.append(r + 1)
-                added = True
-        if not added:
+
+    def stream(select) -> list[tuple[int, int]]:
+        lists = {int(o): [j for j in per_obj[int(o)] if select[j]] for o in obj_order}
+        out: list[tuple[int, int]] = []
+        for r in range(cfg.max_starts_per_object):
+            added = False
+            for o in obj_order:
+                acc = lists[int(o)]
+                if r < len(acc):
+                    out.append((acc[r], r + 1))
+                    added = True
+            if not added:
+                break
+        return out
+
+    main, timed = stream(~is_time), stream(is_time)
+    total = len(main) + len(timed)
+    if n_windows is not None and n_windows > total:
+        raise ValueError(f"asked for {n_windows} windows, the pool gives {total}")
+    n = total if n_windows is None else int(n_windows)
+    picked: list[tuple[int, int]] = []
+    im = it = 0
+    for i in range(n):
+        want_time = (_time_share_count(i + 1, cfg.dev_time_share)
+                     > _time_share_count(i, cfg.dev_time_share))
+        if want_time and it >= len(timed) or not want_time and im >= len(main):
+            if n_windows is not None:
+                which = "dev_time" if want_time else "train/dev"
+                raise ValueError(f"asked for {n_windows} windows: the {which} stream runs "
+                                 f"out at window {i} (main {len(main)}, dev_time {len(timed)})")
+            picked += main[im:] + timed[it:]  # every accepted start: the rest, in order
             break
-    if n_windows is not None:
-        if n_windows > len(chosen):
-            raise ValueError(f"asked for {n_windows} windows, the pool gives {len(chosen)}")
-        chosen, rounds = chosen[:n_windows], rounds[:n_windows]
+        if want_time:
+            picked.append(timed[it])
+            it += 1
+        else:
+            picked.append(main[im])
+            im += 1
+    chosen = [j for j, _ in picked]
+    rounds = [r for _, r in picked]
     out = elig.take(pa.array(chosen, type=pa.int64()))
     out = out.append_column("window_index", pa.array(np.arange(len(chosen)), type=pa.int64()))
     out = out.append_column("start_round", pa.array(rounds, type=pa.int64()))
@@ -1312,18 +1374,56 @@ def _ids_digest(windows) -> str:
     return hashlib.sha256(idx.tobytes() + nid.tobytes() + t.tobytes()).hexdigest()
 
 
+def table_sha256(table) -> str:
+    """SHA-256 of a table's content: every column's name, type, validity and values, in order.
+
+    Used to pin a run's window table (labels, elements, strata inputs and all), so a
+    resumed run can't continue on windows that changed in any column. Independent of
+    how the table is chunked in memory.
+    """
+    import hashlib
+    import json
+
+    import pyarrow as pa
+
+    h = hashlib.sha256()
+    for name in table.column_names:
+        col = table.column(name).combine_chunks()
+        h.update(json.dumps([name, str(col.type), len(col)]).encode())
+        if pa.types.is_integer(col.type) or pa.types.is_floating(col.type) or (
+            pa.types.is_boolean(col.type)
+        ):
+            valid = col.is_valid().to_numpy(zero_copy_only=False)
+            vals = col.fill_null(False if pa.types.is_boolean(col.type) else 0).to_numpy(
+                zero_copy_only=False)
+            h.update(np.ascontiguousarray(valid).tobytes())
+            h.update(np.ascontiguousarray(vals).tobytes())
+        else:
+            h.update(json.dumps(col.to_pylist(), default=str).encode())
+    return h.hexdigest()
+
+
+def _json_sha256(obj) -> str:
+    import hashlib
+    import json
+
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def _chunk_paths(out_dir: Path, k: int) -> tuple[Path, Path, Path]:
     stem = out_dir / f"chunk_{k:05d}"
     return (stem.with_suffix(".parquet"), stem.with_suffix(".log.jsonl"),
             stem.with_suffix(".done.json"))
 
 
-def chunk_is_complete(out_dir: str | Path, k: int, windows_digest: str) -> bool:
+def chunk_is_complete(out_dir: str | Path, k: int, windows_digest: str,
+                      plan_sha256: str | None = None) -> bool:
     """True if chunk ``k`` was written and verified: marker present, hashes and windows match.
 
     A chunk counts as done only when its marker (written last) names the same windows
-    and both files on disk still hash to what the marker recorded. Anything else (no
-    marker, a partial file, a file changed since) means the chunk is redone.
+    (and, if ``plan_sha256`` is given, the same run plan) and both files on disk still
+    hash to what the marker recorded. Anything else (no marker, a partial file, a file
+    changed since) means the chunk is redone.
     """
     import json
 
@@ -1336,6 +1436,7 @@ def chunk_is_complete(out_dir: str | Path, k: int, windows_digest: str) -> bool:
         return False
     return (
         m.get("windows_sha256") == windows_digest
+        and (plan_sha256 is None or m.get("plan_sha256") == plan_sha256)
         and m.get("parquet_sha256") == file_sha256(parquet)
         and m.get("log_sha256") == file_sha256(log)
     )
@@ -1348,7 +1449,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def run_chunk(windows, k: int, out_dir: Path, settings: RunSettings, dt_s, residual_cfg,
-              space_weather, strata, truth_runner, truth_cfg) -> dict:
+              space_weather, strata, truth_runner, truth_cfg, *, plan_sha256: str | None = None,
+              code: dict | None = None) -> dict:
     """Generate one chunk: SGP4 here, truth through ``truth_runner``, rows, files, marker.
 
     Steps: SGP4 on the horizon grid, the epoch states and, under the fitted start rule,
@@ -1370,6 +1472,9 @@ def run_chunk(windows, k: int, out_dir: Path, settings: RunSettings, dt_s, resid
             (:meth:`TruthWorkerPool.run`, or a stand-in in tests).
         truth_cfg: the truth configuration the runner uses (its start rule decides
             whether fit samples are built and passed).
+        plan_sha256, code: the run plan's hash and the code provenance, recorded in the
+            marker (:func:`run_generation` passes both; a resume refuses markers of
+            another plan).
 
     Returns:
         The marker's content (counts, hashes, timings).
@@ -1437,6 +1542,7 @@ def run_chunk(windows, k: int, out_dir: Path, settings: RunSettings, dt_s, resid
             truth_n_evaluations=None if truth is None else truth.n_evaluations,
             truth_start_scale=None if truth is None else truth.start_scale,
             **_fit_fields(truth),
+            **_fit_sample_fields(fits[i], float(row["epoch_tt_s"])),
             **_du_fields(res.table, sgp4[i]),
             flags=_flags(truth, settings.fit_rms_flag_m),
             rows_s=time.perf_counter() - tw,
@@ -1471,6 +1577,8 @@ def run_chunk(windows, k: int, out_dir: Path, settings: RunSettings, dt_s, resid
         "parquet_sha256": file_sha256(parquet),
         "log_sha256": file_sha256(log),
         "windows_sha256": _ids_digest(windows),
+        "plan_sha256": plan_sha256,
+        "code": code,
         "sgp4_s": t_sgp4,
         "truth_s": t_truth,
         "rows_s": t_rows,
@@ -1489,6 +1597,23 @@ def _fit_fields(truth) -> dict:
     return {"fit_status": fit.status, "fit_iterations": fit.iterations, "fit_rms_m": fit.rms_m,
             "fit_max_m": fit.max_m, "fit_wall_s": fit.wall_s,
             "fit_n_evaluations": fit.n_evaluations}
+
+
+def _fit_sample_fields(fit, epoch_tt_s: float) -> dict:
+    """First and last fit-sample times relative to the epoch, and their count (None without).
+
+    Under the fitted start the samples must all lie at or before the epoch (only SGP4
+    states before the start enter the fit); the log records it per window so it can be
+    checked from the log alone.
+    """
+    traj = None if fit is None else getattr(fit, "trajectory", None)
+    if traj is None:
+        return {"fit_sample_first_offset_s": None, "fit_sample_last_offset_s": None,
+                "fit_n_samples": None}
+    tt = np.asarray(traj.t_tt_s)
+    return {"fit_sample_first_offset_s": float(tt[0] - epoch_tt_s),
+            "fit_sample_last_offset_s": float(tt[-1] - epoch_tt_s),
+            "fit_n_samples": int(tt.size)}
 
 
 def _du_fields(table, sgp4) -> dict:
@@ -1543,29 +1668,68 @@ def status_counts(records: Iterable[dict]) -> dict[str, int]:
     return {"|".join(k): v for k, v in count_windows(results).items()}
 
 
+#: Directories whose untracked files count as code changes in :func:`code_provenance`.
+CODE_DIRS = ("src", "scripts", "config")
+
+
 def code_provenance(repo: str | Path = REPO) -> dict:
-    """The code commit a run used, and whether the working tree had changes."""
+    """The code a run used: commit, tracked changes, untracked files, and a digest of both.
+
+    Returns:
+        ``commit`` (HEAD), ``dirty`` (tracked files differ from it),
+        ``untracked_files`` (count of untracked, not ignored, files under
+        :data:`CODE_DIRS`), ``untracked_paths`` (their paths) and ``worktree_sha256``:
+        SHA-256 of ``git diff HEAD`` plus each untracked file's path and bytes, or
+        None for a clean tree. Two calls agree on everything only if the code is the
+        same, so a run plan can pin it even on a tree with changes.
+    """
+    import hashlib
     import subprocess
 
-    def git(*a):
-        return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True,
-                              check=False).stdout.strip()
+    def git(*a, strip=True):
+        out = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, check=False
+                             ).stdout.decode("utf-8", "surrogateescape")
+        return out.strip() if strip else out
 
-    return {"commit": git("rev-parse", "HEAD") or None,
-            "dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
+    dirty = bool(git("status", "--porcelain", "--untracked-files=no"))
+    untracked = [x for x in git("ls-files", "--others", "--exclude-standard", "--",
+                                *CODE_DIRS).splitlines() if x]
+    digest = None
+    if dirty or untracked:
+        h = hashlib.sha256(git("diff", "HEAD", "--binary", strip=False).encode(
+            "utf-8", "surrogateescape"))
+        for rel in sorted(untracked):
+            h.update(rel.encode() + b"\0")
+            path = Path(repo) / rel
+            if path.is_file():
+                h.update(path.read_bytes())
+        digest = h.hexdigest()
+    return {"commit": git("rev-parse", "HEAD") or None, "dirty": dirty,
+            "untracked_files": len(untracked), "untracked_paths": untracked,
+            "worktree_sha256": digest}
 
 
 def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s, residual_cfg,
                    space_weather, strata, truth_runner, truth_cfg, restart_runner=None,
                    max_chunk_attempts: int = 3, manifest_extra: dict | None = None,
-                   progress=None) -> dict:
+                   plan_extra: dict | None = None, progress=None) -> dict:
     """Run (or resume) a chunked generation over a window table and write its manifest.
 
+    Only windows labeled with :data:`RUN_LABELS` (train, dev, dev_time) are accepted.
+
     Chunks are fixed by the window order and ``settings.chunk_windows``. A plan file
-    (``run_plan.json``) records the run's identity on the first call; a later call with
-    a different window table, chunk size or label is refused, so a resumed run can't
-    mix two runs. Chunks already complete (:func:`chunk_is_complete`) are skipped;
-    the rest are generated. Memory is bounded by one chunk.
+    (``run_plan.json``) records the run's identity on the first call, and a later call
+    whose plan differs in any field is refused, so a resumed run can't mix inputs. The
+    plan pins: run id, label, chunk size, the window table's whole content
+    (:func:`table_sha256`: labels and elements included), the horizon values, the
+    residual settings, the truth settings, the start rule and ap switch, the
+    conversion, the flag threshold, the code (:func:`code_provenance`, untracked files
+    and uncommitted changes included) and everything in ``plan_extra`` (the script
+    passes the hashes of every config, the space-weather source and copy, the windows
+    file and the pool manifest). Every chunk marker records the plan's hash and the
+    code; a marker of another plan in the directory is refused too (it means the plan
+    file was replaced). Chunks already complete (:func:`chunk_is_complete`) are
+    skipped; the rest are generated. Memory is bounded by one chunk.
 
     Args:
         windows: the window table (sample order).
@@ -1584,10 +1748,14 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
             to ``crashes.jsonl`` and counted in the manifest; after
             ``max_chunk_attempts`` failed attempts on one chunk the run stops.
         manifest_extra: recorded in the manifest (configs, inputs, space-weather copy).
+        plan_extra: further identity pinned in the plan (JSON values).
         progress: optional callable(marker) after each new chunk.
 
     Returns:
         The manifest written to ``run_manifest.json``.
+
+    Raises:
+        ValueError: windows with another label, a plan or marker of another run.
     """
     import dataclasses
     import datetime as dt_mod
@@ -1595,35 +1763,59 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
     import json
     from concurrent.futures.process import BrokenProcessPool
 
+    labels = set(windows.column("split").to_pylist())
+    if not labels <= set(RUN_LABELS):
+        raise ValueError(f"windows carry split labels {sorted(labels - set(RUN_LABELS))}; "
+                         f"a run takes only {RUN_LABELS}")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     digest = _ids_digest(windows)
     truth_json = json.dumps(dataclasses.asdict(truth_cfg), sort_keys=True)
+    dt_arr = np.ascontiguousarray(np.asarray(dt_s, dtype=np.float64))
+    code = code_provenance()
     plan = {
         "run_id": settings.run_id, "label": settings.label,
         "chunk_windows": settings.chunk_windows, "include_observed": settings.include_observed,
         "n_windows": windows.num_rows, "windows_sha256": digest,
-        "horizons": int(np.asarray(dt_s).size),
+        "windows_table_sha256": table_sha256(windows),
+        "horizons": int(dt_arr.size),
+        "horizons_sha256": hashlib.sha256(dt_arr.tobytes()).hexdigest(),
+        "residual_settings_sha256": _json_sha256(dataclasses.asdict(residual_cfg)),
         "truth_settings_sha256": hashlib.sha256(truth_json.encode()).hexdigest(),
         "start_rule": truth_cfg.start_rule, "msis_ap_switch": truth_cfg.msis_ap_switch,
         # the targets' along-track angle: unwrapped along each window (2026-11-25)
         "rtn_conversion": RTN_CONVERSION,
         "fit_rms_flag_m": settings.fit_rms_flag_m,
+        "code": code,
+        **json.loads(json.dumps(plan_extra or {}, default=str)),
     }
+    plan_sha256 = _json_sha256(plan)
     plan_path = out / "run_plan.json"
     if plan_path.exists():
         old = json.loads(plan_path.read_text())
-        diff = {k: (old.get(k), v) for k, v in plan.items() if old.get(k) != v}
+        keys = sorted(set(old) | set(plan))
+        diff = {k: (old.get(k), plan.get(k)) for k in keys if old.get(k) != plan.get(k)}
         if diff:
             raise ValueError(f"{out} holds a different run; differing plan fields: {diff}")
-    else:
+    foreign = []
+    for mpath in sorted(out.glob("chunk_*.done.json")):
+        try:
+            m = json.loads(mpath.read_text())
+        except ValueError:
+            continue  # a damaged marker: its chunk is redone
+        if m.get("plan_sha256") != plan_sha256:
+            foreign.append(mpath.name)
+    if foreign:
+        raise ValueError(f"{out}: {len(foreign)} chunk markers belong to another run plan "
+                         f"(first: {foreign[0]}); refusing to mix runs")
+    if not plan_path.exists():
         _atomic_write_text(plan_path, json.dumps(plan, indent=1) + "\n")
 
     bounds = chunk_bounds(windows.num_rows, settings.chunk_windows)
     new, skipped = [], []
     for k, (a, b) in enumerate(bounds):
         part = windows.slice(a, b - a)
-        if chunk_is_complete(out, k, _ids_digest(part)):
+        if chunk_is_complete(out, k, _ids_digest(part), plan_sha256):
             skipped.append(k)
             continue
         part_strata = {key: v[a:b] for key, v in strata.items()}
@@ -1632,7 +1824,8 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
             attempt += 1
             try:
                 marker = run_chunk(part, k, out, settings, dt_s, residual_cfg, space_weather,
-                                   part_strata, truth_runner, truth_cfg)
+                                   part_strata, truth_runner, truth_cfg,
+                                   plan_sha256=plan_sha256, code=code)
                 break
             except BrokenProcessPool as exc:
                 crash = {"chunk": k, "attempt": attempt,
@@ -1661,6 +1854,7 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
                if crash_path.exists() else [])
     manifest = {
         "plan": plan,
+        "plan_sha256": plan_sha256,
         "code": code_provenance(),
         "n_chunks": len(bounds),
         "chunks_written_this_call": new,
@@ -1700,7 +1894,9 @@ __all__ = [
     "GenerationConfig",
     "PoolResult",
     "REISSUE_MAX_GAP_S",
+    "CODE_DIRS",
     "RTN_CONVERSION",
+    "RUN_LABELS",
     "ReissueStats",
     "RunSettings",
     "TruthWorkerPool",
@@ -1723,6 +1919,7 @@ __all__ = [
     "run_generation",
     "sample_windows",
     "status_counts",
+    "table_sha256",
     "window_result",
     "window_strata",
     "CandidateResult",

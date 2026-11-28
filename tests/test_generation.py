@@ -74,13 +74,22 @@ def test_generation_config_is_approved_and_has_the_decided_stages(gcfg):
     assert gcfg.status == "approved 2026-11-25"
     assert gcfg.fit_rms_flag_m == 1000.0
     assert gcfg.stage_windows == {"pilot": 5000, "first_batch": 50000, "ceiling": 300000}
-    assert gcfg.roles == ("train", "dev")
+    assert gcfg.roles == ("train", "dev", "dev_time")
+    assert gcfg.dev_time_share == 0.10
     assert gcfg.min_start_spacing_days == 7.0
 
 
 def test_generation_config_refuses_test_roles_and_short_spacing(gcfg):
     with pytest.raises(ValueError, match="roles"):
         dataclasses.replace(gcfg, roles=("train", "test"))
+    with pytest.raises(ValueError, match="roles"):
+        dataclasses.replace(gcfg, roles=("dev_time",))
+    with pytest.raises(ValueError, match="dev_time_share"):
+        dataclasses.replace(gcfg, roles=("train", "dev"))  # a share with no dev_time
+    with pytest.raises(ValueError, match="dev_time_share"):
+        dataclasses.replace(gcfg, dev_time_share=0.0)  # dev_time with no share
+    with pytest.raises(ValueError, match="dev_time_share"):
+        dataclasses.replace(gcfg, dev_time_share=1.0)
     with pytest.raises(ValueError, match="at least 7"):
         dataclasses.replace(gcfg, min_start_spacing_days=6.9)
 
@@ -478,6 +487,10 @@ def test_windows_must_end_within_the_downloaded_history():
 
 
 def _labeled_pool(n_obj=40, n_epochs=60, seed=1):
+    """Synthetic labeled pool over 2020: train, dev, held-out roles, some excluded rows.
+
+    Dev objects' epochs on days 100-190 are dev_time (a stand-in time block).
+    """
     rng = np.random.default_rng(seed)
     ids, t, lab = [], [], []
     base = F.utc_to_tt_seconds("2020-01-01T00:00:00")
@@ -487,7 +500,10 @@ def _labeled_pool(n_obj=40, n_epochs=60, seed=1):
         for x in times:
             ids.append(10000 + o)
             t.append(float(x))
-            lab.append(role if rng.random() > 0.1 else "excluded")
+            r = role
+            if role == "dev" and 100 * DAY <= x - base <= 190 * DAY:
+                r = "dev_time"
+            lab.append(r if rng.random() > 0.1 else "excluded")
     return pa.table({"norad_id": ids, "epoch_tt_s": t, "split": lab})
 
 
@@ -495,18 +511,59 @@ def test_sampling_spacing_roles_and_rounds(gcfg):
     pool = _labeled_pool()
     cfg = dataclasses.replace(gcfg, max_starts_per_object=5)
     w = G.sample_windows(pool, cfg)
-    assert set(w.column("split").to_pylist()) <= {"train", "dev"}
+    assert set(w.column("split").to_pylist()) == {"train", "dev", "dev_time"}
     ids, t = w.column("norad_id").to_numpy(), w.column("epoch_tt_s").to_numpy()
     for o in np.unique(ids):
+        # spacing and the cap hold over an object's starts in both streams together
         ts = np.sort(t[ids == o])
         assert ts.size <= 5
         assert np.all(np.diff(ts) >= 7 * DAY)
-    # every object gets its first start before any gets a second
+    # in each stream, every object gets its first start before any gets a second
+    rounds = w.column("start_round").to_numpy()
+    split = np.array(w.column("split").to_pylist())
+    for timed in (True, False):
+        sel = (split == "dev_time") == timed
+        r, o = rounds[sel], ids[sel]
+        assert np.all(np.diff(r) >= 0)
+        n_obj = np.unique(o).size
+        assert np.unique(o[:n_obj]).size == n_obj
+    assert w.column("window_index").to_pylist() == list(range(w.num_rows))
+
+
+def test_sampling_without_dev_time_is_one_stream(gcfg):
+    """With no dev_time share the rule is the single-stream rule of 2026-11-25."""
+    pool = _labeled_pool()
+    cfg = dataclasses.replace(gcfg, roles=("train", "dev"), dev_time_share=0.0,
+                              max_starts_per_object=5)
+    w = G.sample_windows(pool, cfg)
+    assert set(w.column("split").to_pylist()) == {"train", "dev"}
     rounds = w.column("start_round").to_numpy()
     assert np.all(np.diff(rounds) >= 0)
-    n_obj = np.unique(ids).size
-    assert np.unique(ids[:n_obj]).size == n_obj
-    assert w.column("window_index").to_pylist() == list(range(w.num_rows))
+
+
+def test_dev_time_share_is_exact_and_spread(gcfg):
+    pool = _labeled_pool(n_obj=80)
+    w = G.sample_windows(pool, gcfg, 200)
+    is_time = np.array(w.column("split").to_pylist()) == "dev_time"
+    # the first n windows hold floor(n * 0.1) dev_time windows, for every n
+    for n in range(1, 201):
+        assert is_time[:n].sum() == n // 10, n
+    assert G._time_share_count(50_000, 0.1) == 5_000
+    assert G._time_share_count(29, 0.1) == 2
+    # the dev_time windows come only from dev objects' dev_time rows
+    lab = {(r["norad_id"], r["epoch_tt_s"]): r["split"] for r in pool.to_pylist()}
+    for r in w.filter(pa.array(is_time)).to_pylist():
+        assert lab[(r["norad_id"], r["epoch_tt_s"])] == "dev_time"
+
+
+def test_dev_time_stream_running_out_is_refused(gcfg):
+    pool = _labeled_pool()
+    big = dataclasses.replace(gcfg, dev_time_share=0.9)
+    with pytest.raises(ValueError, match="dev_time stream runs out"):
+        G.sample_windows(pool, big, 200)
+    no_time = pool.filter(pc.not_equal(pool.column("split"), "dev_time"))
+    with pytest.raises(ValueError, match="dev_time stream runs out"):
+        G.sample_windows(no_time, gcfg, 30)
 
 
 def test_sampling_is_seeded_and_stages_are_prefixes(gcfg):
@@ -687,20 +744,29 @@ def tcfg():
 
 
 def _run(tmp_path, elsets, sw, rcfg, gcfg, runner=None, chunk=3, windows=None, restart=None,
-         truth_cfg=None):
+         truth_cfg=None, dt=None, plan_extra=None):
     from orbit_correction import truth_prop as T
 
     w = windows if windows is not None else _windows(elsets, gcfg)
-    dt = R.horizon_grid(rcfg)
-    dt = dt[dt <= DAY]
+    if dt is None:
+        dt = R.horizon_grid(rcfg)
+        dt = dt[dt <= DAY]
     runner = runner or FakeTruth(w, dt)
     strata = G.window_strata(w, sw, rcfg, gcfg)
     settings = G.RunSettings(run_id="test", label="baseline", chunk_windows=chunk, n_workers=1)
     man = G.run_generation(w, tmp_path / "run", settings, dt_s=dt, residual_cfg=rcfg,
                            space_weather=sw, strata=strata, truth_runner=runner,
                            truth_cfg=truth_cfg or T.load_truth_config(),
-                           restart_runner=restart, manifest_extra={"inputs": {"x": 1}})
+                           restart_runner=restart, manifest_extra={"inputs": {"x": 1}},
+                           plan_extra={"space_weather_source_sha256": "a" * 64}
+                           if plan_extra is None else plan_extra)
     return w, dt, runner, man
+
+
+def _set(table, name, values):
+    i = table.column_names.index(name)
+    return table.set_column(i, table.schema.field(name), pa.array(values,
+                                                                 table.schema.field(name).type))
 
 
 def test_run_writes_chunks_log_and_manifest(tmp_path, elsets, sw, rcfg, gcfg):
@@ -742,6 +808,23 @@ def test_run_writes_chunks_log_and_manifest(tmp_path, elsets, sw, rcfg, gcfg):
     assert man["n_chunks"] == 3 and man["chunks_written_this_call"] == [0, 1, 2]
     assert man["inputs"] == {"x": 1} and "commit" in man["code"]
     assert json.loads((out / "run_manifest.json").read_text()) == man
+    # fit samples: 361 at 60 s over [epoch - 6 h, epoch], logged per window
+    for r in log:
+        assert (r["fit_sample_first_offset_s"], r["fit_sample_last_offset_s"],
+                r["fit_n_samples"]) == (-21600.0, 0.0, 361), r["window_index"]
+
+
+def test_run_accepts_dev_time_and_refuses_other_labels(tmp_path, elsets, sw, rcfg, gcfg):
+    w = _windows(elsets, gcfg)
+    w = _set(w, "split", ["train", "dev", "dev_time", "dev"] * 2)
+    _, _, _, man = _run(tmp_path, elsets, sw, rcfg, gcfg, windows=w)
+    assert man["status_by_split"]["dev_time|ok"] >= 1
+    assert G.RUN_LABELS == ("train", "dev", "dev_time")
+    for bad in ("test", "reserved_object", "reserved_time", "excluded"):
+        wb = _set(w, "split", ["train"] * 7 + [bad])
+        with pytest.raises(ValueError, match="split labels"):
+            _run(tmp_path / bad, elsets, sw, rcfg, gcfg, windows=wb)
+        assert not (tmp_path / bad / "run").exists()  # refused before anything is written
 
 
 def test_resume_skips_verified_chunks_and_redoes_damaged_ones(tmp_path, elsets, sw, rcfg, gcfg):
@@ -766,12 +849,127 @@ def test_resume_skips_verified_chunks_and_redoes_damaged_ones(tmp_path, elsets, 
 
 
 def test_chunk_marker_names_its_windows(tmp_path, elsets, sw, rcfg, gcfg):
-    w, *_ = _run(tmp_path, elsets, sw, rcfg, gcfg)
+    w, _, _, man = _run(tmp_path, elsets, sw, rcfg, gcfg)
     out = tmp_path / "run"
     digest = G._ids_digest(w.slice(0, 3))
     assert G.chunk_is_complete(out, 0, digest)
     assert not G.chunk_is_complete(out, 0, G._ids_digest(w.slice(1, 3)))
     assert G.chunk_bounds(8, 3) == [(0, 3), (3, 6), (6, 8)]
+    # markers record the plan's hash and the code
+    marker = json.loads((out / "chunk_00000.done.json").read_text())
+    assert marker["plan_sha256"] == man["plan_sha256"]
+    assert marker["code"]["commit"] == man["plan"]["code"]["commit"]
+    assert G.chunk_is_complete(out, 0, digest, man["plan_sha256"])
+    assert not G.chunk_is_complete(out, 0, digest, "0" * 64)
+
+
+def _resume_changed(tmp_path, elsets, sw, rcfg, gcfg, new_rcfg=None, before_resume=None,
+                    **changes):
+    """Run, drop chunk 2's marker, then resume with one input changed: must be refused."""
+    w, dt, _, _ = _run(tmp_path, elsets, sw, rcfg, gcfg)
+    (tmp_path / "run" / "chunk_00002.done.json").unlink()
+    kw = {"windows": w, "dt": dt, **changes}
+    if before_resume is not None:
+        before_resume()
+    with pytest.raises(ValueError, match="different run|another run plan") as exc:
+        _run(tmp_path, elsets, sw, new_rcfg or rcfg, gcfg, **kw)
+    # nothing was written for the missing chunk
+    assert not (tmp_path / "run" / "chunk_00002.done.json").exists()
+    return str(exc.value)
+
+
+def test_resume_refuses_changed_band_edges(tmp_path, elsets, sw, rcfg, gcfg):
+    r2 = dataclasses.replace(rcfg, altitude_edges_km=tuple(x + 1 for x in rcfg.altitude_edges_km))
+    assert "residual_settings_sha256" in _resume_changed(tmp_path, elsets, sw, rcfg, gcfg,
+                                                         new_rcfg=r2)
+
+
+def test_resume_refuses_shifted_horizons(tmp_path, elsets, sw, rcfg, gcfg):
+    dt = R.horizon_grid(rcfg)
+    dt = dt[dt <= DAY]
+    shifted = dt + np.r_[0.0, np.ones(dt.size - 1)]  # every horizon but t0 moved by 1 s
+    msg = _resume_changed(tmp_path, elsets, sw, rcfg, gcfg, dt=shifted)
+    assert "horizons_sha256" in msg
+
+
+@pytest.mark.parametrize("column, edit", [
+    ("split", lambda v: ["dev"] + v[1:]),                       # a label changed
+    ("bstar_per_earth_radii", lambda v: v[:7] + [2 * v[7]]),    # B* doubled in chunk 2
+])
+def test_resume_refuses_changed_windows(tmp_path, elsets, sw, rcfg, gcfg, column, edit):
+    w = _windows(elsets, gcfg)
+    w2 = _set(w, column, edit(w.column(column).to_pylist()))
+    assert G._ids_digest(w2) == G._ids_digest(w)  # same identities: only content changed
+    msg = _resume_changed(tmp_path, elsets, sw, rcfg, gcfg, windows=w2)
+    assert "windows_table_sha256" in msg
+
+
+def test_resume_refuses_another_space_weather_source(tmp_path, elsets, sw, rcfg, gcfg):
+    msg = _resume_changed(tmp_path, elsets, sw, rcfg, gcfg,
+                          plan_extra={"space_weather_source_sha256": "b" * 64})
+    assert "space_weather_source_sha256" in msg
+
+
+def test_resume_refuses_changed_code(tmp_path, elsets, sw, rcfg, gcfg, monkeypatch):
+    real = G.code_provenance()
+
+    def edit_code():
+        monkeypatch.setattr(G, "code_provenance",
+                            lambda repo=None: {**real, "dirty": True, "worktree_sha256": "c" * 64})
+
+    assert "'code'" in _resume_changed(tmp_path, elsets, sw, rcfg, gcfg, before_resume=edit_code)
+
+
+def test_markers_of_another_plan_are_refused(tmp_path, elsets, sw, rcfg, gcfg):
+    """Replacing the plan file doesn't let a resume adopt another run's chunks."""
+    w, dt, _, _ = _run(tmp_path, elsets, sw, rcfg, gcfg)
+    out = tmp_path / "run"
+    (out / "run_plan.json").unlink()
+    (out / "chunk_00002.done.json").unlink()
+    w2 = _set(w, "bstar_per_earth_radii",
+              [2 * x for x in w.column("bstar_per_earth_radii").to_pylist()])
+    with pytest.raises(ValueError, match="another run plan"):
+        _run(tmp_path, elsets, sw, rcfg, gcfg, windows=w2, dt=dt)
+    assert not (out / "run_plan.json").exists()
+    # the unchanged inputs still resume (the plan file is rewritten identically)
+    _, _, runner, man = _run(tmp_path, elsets, sw, rcfg, gcfg, windows=w, dt=dt,
+                             runner=FakeTruth(w, dt))
+    assert man["chunks_written_this_call"] == [2]
+
+
+def test_table_digest_sees_every_column_not_chunking(elsets, gcfg):
+    w = _windows(elsets, gcfg)
+    d = G.table_sha256(w)
+    assert G.table_sha256(pa.concat_tables([w.slice(0, 3), w.slice(3)])) == d
+    assert G.table_sha256(w.slice(0, 7)) != d
+    mm = w.column("mean_motion_dot").to_pylist()
+    assert G.table_sha256(_set(w, "mean_motion_dot", [None] + mm[1:])) != d
+
+
+def test_code_provenance_counts_untracked_files_and_digests_changes(tmp_path):
+    import subprocess
+
+    def git(*a):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c",
+                        "user.email=t@example.invalid", *a], check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("x = 1\n")
+    (tmp_path / "notes.txt").write_text("outside the code dirs\n")
+    git("add", "src/a.py")
+    git("commit", "-q", "-m", "init")
+    p0 = G.code_provenance(tmp_path)
+    assert p0["dirty"] is False and p0["untracked_files"] == 0 and p0["worktree_sha256"] is None
+    (tmp_path / "src" / "b.py").write_text("y = 2\n")
+    p1 = G.code_provenance(tmp_path)
+    assert p1["untracked_files"] == 1 and p1["untracked_paths"] == ["src/b.py"]
+    assert p1["dirty"] is False and p1["worktree_sha256"] is not None
+    (tmp_path / "src" / "b.py").write_text("y = 3\n")
+    assert G.code_provenance(tmp_path)["worktree_sha256"] != p1["worktree_sha256"]
+    (tmp_path / "src" / "a.py").write_text("x = 2\n")
+    p2 = G.code_provenance(tmp_path)
+    assert p2["dirty"] is True and p2["commit"] == p0["commit"]
 
 
 def test_below_floor_start_makes_no_truth_job(tmp_path, elsets, sw, rcfg, gcfg):

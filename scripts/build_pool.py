@@ -25,14 +25,17 @@ Per NORAD-ID bucket (``bulk_extract/bucket_NN``, from ``extract_bulk_tle.py``):
    of the downloaded history) are labeled ``excluded``, counted by original label.
 
 Writes ``pool_bucket_NN.parquet`` (catalog columns, SATCAT columns, ``split``) and
-``pool_manifest.json`` (inputs and their hashes, config hashes, the last observed day,
-the split seed, and every count). Counts only: no residual exists at this point, and
+``pool_manifest.json`` (inputs and their hashes, including every extract file read,
+checked against the extract manifest's output hashes where it records them; config
+hashes; the last observed day; the split seed, time blocks and embargoes; and every
+count). Counts only: no residual exists at this point, and
 nothing about held-out objects goes beyond row and object counts per label.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import glob
 import json
@@ -78,6 +81,12 @@ def main(argv=None) -> int:
     if not bucket_dirs:
         raise SystemExit(f"no bucket_* directories in {args.extract_dir}")
     n_buckets = len(bucket_dirs)
+    # the extract manifest's output hashes (recorded from 2026-11-28), to check what is read
+    recorded: dict[str, str] = {}
+    for line in (args.extract_dir / "extract_manifest.jsonl").read_text().splitlines():
+        if line:
+            recorded.update(json.loads(line).get("outputs_sha256", {}))
+    extract_read: dict[str, str] = {}
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     totals: dict[str, Counter] = {k: Counter() for k in (
@@ -90,6 +99,11 @@ def main(argv=None) -> int:
     for d in bucket_dirs:
         b = int(d.name.split("_")[1])
         files = sorted(d.glob("*.parquet"))
+        for f in files:
+            rel = str(f.relative_to(args.extract_dir))
+            extract_read[rel] = generation.file_sha256(f)
+            if rel in recorded and recorded[rel] != extract_read[rel]:
+                raise SystemExit(f"{rel}: hash differs from the extract manifest")
         bulk = pa.concat_tables([pq.read_table(f) for f in files]) if files else None
         parts = []
         if bulk is not None:
@@ -138,6 +152,8 @@ def main(argv=None) -> int:
         "inputs": {
             "extract_manifest_sha256": generation.file_sha256(
                 args.extract_dir / "extract_manifest.jsonl"),
+            "extract_files_read_sha256": dict(sorted(extract_read.items())),
+            "extract_files_checked_against_manifest": sum(r in recorded for r in extract_read),
             "validation_files": {Path(f).name: generation.file_sha256(f) for f in val_files},
             "satcat_sha256": generation.file_sha256(args.satcat),
             "satcat_access": access.read_text().strip() if access.exists() else None,
@@ -151,6 +167,9 @@ def main(argv=None) -> int:
         "split": {
             "seed": split_cfg.seed,
             "status": split_cfg.status,
+            "time_blocks": [dataclasses.asdict(b) for b in split_cfg.time_blocks],
+            "embargo_before_days": split_cfg.embargo_before_days,
+            "embargo_after_days": split_cfg.embargo_after_days,
             "last_fully_observed_date_utc": last_obs,
             "rows_by_label": dict(sorted(totals["split_rows"].items())),
             "objects_by_label": dict(sorted(totals["split_objects"].items())),

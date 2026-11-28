@@ -6,7 +6,8 @@
 # start-spacing rule come from decision 3(c) (approved 2026-11-24); the sampling rule
 # (uniform over an object's eligible element sets, in rounds), the cap, the run
 # settings and the eccentricity bins were approved 2026-11-25, and the fit-misfit flag
-# added then.
+# added then. The dev_time stream (roles and dev_time_share) was added 2026-11-28 with
+# the time-held-out development split; its share is proposed, pending approval.
 
 [generation]
 status = "approved 2026-11-25"
@@ -15,8 +16,16 @@ status = "approved 2026-11-25"
 # Seed of every draw: the order in which an object's eligible epochs are tried, the
 # order of objects within a round, and the daily-Ap subsample.
 seed = 20261124
-# Split labels windows are drawn from. Test-role and reserved rows are never drawn.
-roles = ["train", "dev"]
+# Split labels windows are drawn from. Test-role, reserved and excluded rows are never
+# drawn. dev_time windows (development objects inside a time block, see
+# config/splits.toml) are drawn as their own stream, to dev_time_share of each stage.
+roles = ["train", "dev", "dev_time"]
+# Share of each stage that is dev_time windows (proposed 2026-11-28, pending approval):
+# position i of a sample is a dev_time window when floor((i + 1) * share) > floor(i *
+# share), so the first n windows hold floor(n * share) of them (5,000 of the first
+# batch's 50,000, about 1,250 per block) and a smaller stage is still the first part of
+# a larger one. The rest are train and dev windows, drawn as before.
+dev_time_share = 0.10
 # An object's starts are at least this far apart (decision 3(c): at least a week), so
 # one object's 7-day windows never overlap.
 min_start_spacing_days = 7.0

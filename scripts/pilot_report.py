@@ -6,7 +6,7 @@
         --compare-run data/derived/residuals/pilot_baseline \\
         --out data/derived/residuals/pilot_v2/report
 
-Reads **train and dev rows only**, and refuses a run whose rows or log carry any other
+Reads **train, dev and dev_time rows only**, and refuses a run whose rows or log carry any other
 split label (no statistic of held-out or test-role data is computed anywhere here).
 
 Writes ``report.json`` and ``report.md``:
@@ -46,7 +46,7 @@ import pyarrow.parquet as pq
 
 from orbit_correction import generation
 
-ALLOWED = {"train", "dev"}
+ALLOWED = {"train", "dev", "dev_time"}
 HORIZONS = {"1 h": 3600.0, "1 d": 86400.0, "3 d": 259200.0, "7 d": 604800.0}
 COMPONENTS = ("target_r_km", "target_t_km", "target_n_km")
 
