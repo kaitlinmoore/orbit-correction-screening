@@ -1,10 +1,11 @@
 """Summarise a generation run (and its daily-Ap sensitivity run) for review.
 
     uv run python scripts/pilot_report.py \\
-        --run data/derived/residuals/pilot_v2 \\
-        --dailyap-run data/derived/residuals/pilot_v2_dailyap \\
-        --compare-run data/derived/residuals/pilot_baseline \\
-        --out data/derived/residuals/pilot_v2/report
+        --run data/derived/residuals/<run-id> \\
+        --dailyap-run data/derived/residuals/<run-id>_dailyap \\
+        --out data/derived/residuals/<run-id>/report
+
+(The pilots' runs, for ``--compare-run``, are under ``data/derived/residuals/_superseded/``.)
 
 Reads **train, dev and dev_time rows only**, and refuses a run whose rows or log carry any other
 split label (no statistic of held-out or test-role data is computed anywhere here).

@@ -73,25 +73,40 @@ By object and by time (`src/orbit_correction/splits.py`, `config/splits.toml`, a
 2026-11-23):
 
 - Objects: a seeded hash per NORAD ID (seed 20261123) holds out 20% of objects; 15% of the
-  rest form a development set. The ten validation-case objects are always held out.
+  rest form a development set. The ten validation-case objects are always held out. The
+  draw is the first 8 bytes of SHA-256 of `"<seed>:heldout:<NORAD ID>"`, read as a
+  big-endian unsigned integer and divided by 2^64; an object is held out when it is below
+  0.20. Of the rest, an object is in the development set when a second draw, with `dev`
+  in place of `heldout`, is below 0.15 (`splits.object_draw`).
 - Time: training and development windows (start plus 7 days) end at least 41 days before
   2025-01-01T00:00:00 UTC (by 2024-11-21T00:00 UTC; decided 2026-11-28, was: by the cutoff);
-  test rows start at or after it. A truth target depends on observed F10.7 up to 41 days
-  after its instant (Orekit reads the centred 81-day mean for the instant's day and the next
-  day), so without the embargo the last training targets would depend on flux observed in
-  the test period, the same values that drive the first test windows.
+  test rows start at or after it. A truth target on UTC day D depends on observed F10.7 of
+  days D - 40 to D + 40: Orekit 13.1.9 uses the centred 81-day mean of the instant's own
+  UTC day only (measured 2026-11-28 on the installed jar; the next day's row has zero
+  weight, although earlier versions of this text and `config/splits.toml` say it is read
+  too). A window ending by the embargo has its last instants on day C - 42 at the latest
+  (C - 41 only if it ends exactly at midnight), so it reads flux up to day C - 2: one day
+  of slack. Without the embargo the last training targets would depend on flux observed
+  in the test period, the same values that drive the first test windows.
 - Time blocks (decided 2026-11-28, before any first-batch residual existed): four quarters of
   the training period are held out in time for development evaluation, one per solar phase:
   2016-01-01 to 2016-04-01 (declining, 2015-2016), 2019-07-01 to 2019-10-01 (minimum,
   2018-2020), 2022-01-01 to 2022-04-01 (rise, 2021-2022) and 2024-04-01 to 2024-07-01
   (maximum, 2023-2024). The rule: the calendar quarter holding the phase's midpoint, moved to
   the next quarter if it overlaps a validation event's exclusion window (Q1 2024 holds the
-  TIMED / Cosmos 2221 TCA). A development object's window lying wholly inside a block is
+  TIMED / Cosmos 2221 TCA). The midpoint is the phase's start plus half its length in days:
+  2016-01-01T12:00, 2019-07-03T00:00, 2022-01-01T00:00 and 2024-01-01T12:00. (The comment in
+  `config/splits.toml` gives the minimum's as 2019-07-02, in the same quarter. It is
+  corrected at the next pool rebuild, since the pool pins that file's hash.) A quarter runs
+  from its first instant, inclusive, to the next quarter's first instant, exclusive. So the
+  rise phase's midpoint, exactly 2022-01-01T00:00, falls in Q1 2022. A development object's window lying wholly inside a block is
   labeled `dev_time`; a training object's window there is `excluded`. Around each block, a
   training or development window must end at least 41 days before the block starts and
-  start at least 41 days after it ends (41 days ahead for the centred mean as above; 40.25
-  days back for the centred mean plus the fitted start's 0.25-day span), or it is
-  `excluded`. So no training target depends on F10.7 observed inside a block, and no
+  start at least 41 days after it ends, or it is `excluded`. Before a block starting at B,
+  a window's targets read flux up to day B - 2 at the latest (one day of slack, as for the
+  cutoff). After a block ending at E, a window's fitted truth starts 0.25 days before the
+  window, on day E + 40 at the earliest, and reads back to day E, the first day after the
+  block. 41 is the smallest whole number of days that works there. So no training target depends on F10.7 observed inside a block, and no
   `dev_time` window shares a date with a training window. The 3-4 February 2022 and
   10-11 May 2024 geomagnetic storms fall inside blocks, so training contains neither (nor the
   41 days around them); `dev_time` error covers both.
@@ -116,6 +131,15 @@ date with training windows (in the fourth pool's first-batch sample all of them 
 day with training windows, and 79% shared the 3-hour as-of slot), so a model that learned
 each date's realized atmosphere from training targets would look better there than it can
 in the test period. `dev_time` removes that.
+
+**What `dev_time` doesn't reproduce of the test condition** (noted 2026-11-28). The blocks
+lie inside the training period, so anything that drifts over the years (the catalog's
+population, tracking and element-set practice, the solar cycle) is interpolated for
+`dev_time` and extrapolated for test. And about 22% of the day-weights in the centred
+81-day means behind `dev_time` targets fall on days outside the block, which training
+targets also average; for a year of test it is about 3% (arithmetic on a 91-day block and
+a 365-day test period). Expect `dev_time` error to read a little better than test error,
+and say so wherever `dev_time` numbers are reported.
 
 **What "unseen object" means.** Held-out objects are unseen by NORAD ID: no row of theirs is
 trained on. They are mostly not unseen by family: most held-out objects share a launch or
@@ -398,7 +422,8 @@ informs the model uses train-role objects.
 
 Code: `src/orbit_correction/generation.py`; scripts `build_candidate_ids.py`,
 `extract_bulk_tle.py`, `build_pool.py`, `sample_windows.py`, `generate_residuals.py`,
-`pilot_report.py`; settings in `config/generation.toml` (approved 2026-11-25).
+`pilot_report.py`; settings in `config/generation.toml` (approved 2026-11-25; the
+`dev_time` share 2026-11-28).
 
 - **Download list.** A superset of the objects the filters can keep, from SATCAT alone:
   allowed object types and not an operational payload (both exact, the filter reads the
@@ -460,8 +485,13 @@ Code: `src/orbit_correction/generation.py`; scripts `build_candidate_ids.py`,
   round k takes every object's k-th start (objects in a seeded order), so every object
   has one start before any has two, and a smaller stage is the first part of a larger one.
   Uniform over element sets means better-tracked periods get more starts; coverage is
-  reported by year, altitude band, solar bin, eccentricity bin and split.
-- **dev_time stream (2026-11-28; share proposed).** `dev_time` windows are drawn as their
+  reported by year, altitude band, solar bin, eccentricity bin and split. The start draw
+  hashes `"<seed>:start:<NORAD ID>:<epoch>"` with the epoch written as numpy's `repr` of a
+  float64, `np.float64(784067597.87968)` under numpy 2. Numpy 1.x writes the bare number,
+  so the same code under numpy 1.x would draw a different sample without saying so. The
+  key is kept, since changing it changes every sample; the lock pins numpy 2.5.5, and run
+  plans pin the installed version. The daily-Ap draw writes the plain float.
+- **dev_time stream (2026-11-28; share approved 2026-11-28).** `dev_time` windows are drawn as their
   own stream, to a fixed share of each stage (`dev_time_share = 0.10`): position i of a
   sample is a `dev_time` window when floor((i + 1) x share) > floor(i x share), so the first
   n windows hold floor(n x share) of them and a smaller stage is still the first part of a
@@ -491,6 +521,17 @@ Code: `src/orbit_correction/generation.py`; scripts `build_candidate_ids.py`,
   what the sampling manifest records, and the pool's filter and split configs must be the
   repo's current ones. The space-weather copy is written once; a rerun keeps an existing
   copy with the same bytes. Runs accept `train`, `dev` and `dev_time` windows only.
+- **Further refusals (2026-11-28).** The plan also pins the software environment (Python,
+  the versions of numpy, scipy, pyarrow, sgp4, astropy, astropy-iers-data, pyerfa and the
+  Orekit stack, and the Earth-orientation table in use: `generation.environment_provenance`),
+  and a hash of the parsed space-weather values, computed by `run_generation` itself, so a
+  direct library call is covered too. A run is refused before anything is written when git
+  gives no answer for the checkout (a failed call, no repository, no commit), when a
+  tracked file carries git's skip-worktree or assume-unchanged flag (git would not see an
+  edit to it), or when the script and the package it imports are in different checkouts.
+  And every window is relabeled at run start with the current split code, the pool's last
+  observed day and its history end. Any difference from the stored label is refused, so
+  a rule change in the code with no config change can't pass.
 - **Window fates.** Every sampled window gets one log record and one status: `ok`, the
   row builder's drops (`truth_error`, `truth_fit_failed` for a fitted start that did not
   converge, `sgp4_error`, `truth_reentry`, `sgp4_floor`), the conversion's refusal
@@ -510,6 +551,14 @@ Code: `src/orbit_correction/generation.py`; scripts `build_candidate_ids.py`,
   their identity, (NORAD ID, start epoch) (decided 2026-11-27), so a window's draw does
   not depend on the rest of the sample; the two pilots' subsamples were drawn by
   position.
+
+**Pilot run directories set aside (2026-11-28).** The residual rows of both pilots, with
+their daily-Ap runs (`pilot_baseline`, `pilot_dailyap`, `pilot_v2`, `pilot_v2_dailyap`),
+carry split labels from before the time blocks: under the current rule some of their
+`train` windows are `excluded` (inside a block or its embargo) and some `dev` windows are
+`dev_time`. They are moved, not deleted, to `data/derived/residuals/_superseded/` and are
+never pooled with later runs. Their figures below stay as exploratory records of the
+pipeline. How the training loader keeps such runs out is settled with the model step.
 
 **Pilot (exploratory, 2026-11-25; train and dev rows only).**
 - **Pool and split:**
@@ -767,6 +816,8 @@ metrics are this project's code, written with AI assistance and checked by the t
   (15% of the non-held-out objects). A `dev_time` window near a block's start averages
   centred-mean F10.7 days just before the block that training targets ending 41 days
   earlier also average; the embargo keeps block-period flux out of training targets, not
-  pre-block flux out of `dev_time` targets.
+  pre-block flux out of `dev_time` targets. About 22% of the day-weights behind `dev_time`
+  targets fall outside the blocks, against about 3% for a year of test (see Splits), so
+  `dev_time` error is expected to read a little better than test error.
 - **Fixtures** include held-out objects and are used only for code checks (see Residual
   dataset).

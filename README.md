@@ -99,22 +99,25 @@ uv run python scripts/sample_windows.py --pool-dir data/derived/pool/pool_v5 \
     --stage first_batch \
     --space-weather data/raw/celestrak/SW-All.txt --out data/derived/windows/first_batch_v5
 # 4. Generation (spawned Orekit workers; resumable), the daily-Ap sensitivity run, report.
-#    Shown for the second pilot (pool_v2 and its pilot sample, before the spike rule). Runs
-#    check the windows against their sampling manifest and its pool manifest (from the
-#    fifth pool on the sampling manifest records the pool's path; otherwise pass
-#    --pool-manifest), and a resume with any changed input, config or code is refused.
+#    Shown for the first batch (pool_v5, first_batch_v5); <run-id> is new. Runs check the
+#    windows against their sampling manifest and its pool manifest (from the fifth pool on
+#    the sampling manifest records the pool's path; otherwise pass --pool-manifest),
+#    relabel every window with the current split code, and refuse a resume with any
+#    changed input, config, code or installed package. Run from a clean commit, in the
+#    checkout the package is installed from, with every call made the same way.
+#    The two pilots' run directories are in data/derived/residuals/_superseded/ (their
+#    labels predate the time blocks).
 uv run --group datagen python scripts/generate_residuals.py \
-    --windows data/derived/windows/pilot_v2/windows.parquet \
+    --windows data/derived/windows/first_batch_v5/windows.parquet \
     --space-weather data/raw/celestrak/SW-All.txt --out-root data/derived/residuals \
-    --run-id pilot_v2
+    --run-id <run-id>
 uv run --group datagen python scripts/generate_residuals.py --daily-ap \
-    --windows data/derived/windows/pilot_v2/windows_dailyap.parquet \
+    --windows data/derived/windows/first_batch_v5/windows_dailyap.parquet \
     --space-weather data/raw/celestrak/SW-All.txt --out-root data/derived/residuals \
-    --run-id pilot_v2_dailyap
-uv run python scripts/pilot_report.py --run data/derived/residuals/pilot_v2 \
-    --dailyap-run data/derived/residuals/pilot_v2_dailyap \
-    --compare-run data/derived/residuals/pilot_baseline \
-    --out data/derived/residuals/pilot_v2/report
+    --run-id <run-id>_dailyap
+uv run python scripts/pilot_report.py --run data/derived/residuals/<run-id> \
+    --dailyap-run data/derived/residuals/<run-id>_dailyap \
+    --out data/derived/residuals/<run-id>/report
 ```
 
 ## Results
@@ -147,11 +150,11 @@ What is implemented here and what is library behaviour:
   - The same detector also drops objects for noise: its thresholds don't depend on the gap between element sets, so slow natural drift over long gaps can trip the inclination rule, and short gaps leave little room for a clean 1 km rise. Some flagged objects trip just past a threshold. Neither a gap-aware threshold nor a margin for near-threshold trips is applied.
 - The non-maneuvering population is chosen with hindsight: the history rules see each object's whole 2015-2025 history, the test period included, and payloads are judged by their SATCAT status of 2026-11-23. They also judge sets the row rules reject (B* outside the allowed range, perigee below 250 km, apogee above 2,000 km).
 - "Unseen objects" are unseen NORAD IDs. Most held-out objects have siblings from the same launch or breakup in training; held-out results are also reported for held-out objects with no training object from the same launch (rule in `docs/methodology.md`, Splits).
-- Development evaluation comes in two kinds: `dev` (unseen objects at dates training also covers) and `dev_time` (unseen objects in four held-out quarters of 2016-2024 with a 41-day embargo either side). Only `dev_time` matches the test condition of unseen objects at unseen dates, and it is small.
+- Development evaluation comes in two kinds: `dev` (unseen objects at dates training also covers) and `dev_time` (unseen objects in four held-out quarters of 2016-2024 with a 41-day embargo either side). Only `dev_time` matches the test condition of unseen objects at unseen dates, and it is small. Its blocks lie inside the training period and share more averaged flux with training targets than the test period does, so its error is expected to read a little better than test error.
 - Prediction windows ending after the last fully observed space-weather day are excluded, so the most recent epochs are never used. Training and development windows end at least 41 days before the 2025-01-01 cutoff, so no training target depends on space weather observed in the test period.
 - The space-weather file is a snapshot of final, revised values. The as-of lookup prevents reading values after the prediction start, but cannot reproduce what an operator knew in real time.
 - The test period is 2025 only for now: windows must end within the downloaded history (the 2015-2025 bulk files). 2026 will be added as a test-period extension when Space-Track publishes its 2026 file.
-- Catalog filter values and split parameters are approved (2026-11-23; time blocks and embargoes 2026-11-28); generation settings (`config/generation.toml`) were approved 2026-11-25, apart from the `dev_time` share (proposed 2026-11-28).
+- Catalog filter values and split parameters are approved (2026-11-23; time blocks and embargoes 2026-11-28); generation settings (`config/generation.toml`) were approved 2026-11-25, and the `dev_time` share on 2026-11-28.
 
 ## AI assistance
 

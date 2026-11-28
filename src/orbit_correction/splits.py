@@ -14,13 +14,15 @@ Test objects never appear in training; test epochs come after training epochs.
 
 How it works
 ------------
-1. **Objects.** Every NORAD ID gets a pseudo-random draw in [0, 1) from
-   SHA-256 of ``"<seed>:<id>"``. The draw depends only on the seed and the ID,
-   not on which other objects are in the catalog, so adding or removing objects
-   never moves an existing object between sets. IDs listed as forced (the
+1. **Objects.** Every NORAD ID gets a pseudo-random draw in [0, 1): the first
+   8 bytes of SHA-256 of ``"<seed>:heldout:<id>"``, read as a big-endian unsigned
+   integer and divided by 2**64 (:func:`object_draw`). The draw depends only on the
+   seed and the ID, not on which other objects are in the catalog, so adding or
+   removing objects never moves an existing object between sets. IDs listed as forced (the
    validation-case objects) are always held out. Of the rest, a draw below
    ``heldout_object_fraction`` holds the object out; a second, independent draw
-   puts a ``dev_object_fraction`` share of the remaining objects in ``dev``.
+   (salt ``dev`` in place of ``heldout``) below ``dev_object_fraction`` puts the
+   object in ``dev``, so that share of the remaining objects is ``dev``.
 2. **Rows.** Each (object, start epoch) row is labeled from its object's role,
    its start epoch and its prediction window ``[start, start + max_horizon]``:
 
@@ -43,11 +45,18 @@ How it works
    inside a block is ``excluded``. Around each block is an embargo: a train or
    dev window must end at least ``embargo_before_days`` before the block starts
    and start at least ``embargo_after_days`` after it ends, unless it lies
-   wholly inside it; otherwise it is ``excluded``. Both are 41 days, because a
-   truth target at an instant depends on observed F10.7 up to 41 days after it
-   (Orekit's centred 81-day mean, read for the instant's day and the next) and
-   up to 40 days before it (40.25 days with the fitted start's 0.25-day span).
-   So no training target depends on flux observed inside a block, and no
+   wholly inside it; otherwise it is ``excluded``. Both are 41 days. A truth
+   instant on UTC day D depends on observed F10.7 of days D - 40 to D + 40:
+   Orekit 13.1.9 uses the centred 81-day mean of the instant's own UTC day only
+   (measured 2026-11-28 on the installed jar; the next day's row has zero weight,
+   although earlier text here said it was read too). Before a block starting at
+   B, a window ending by B - 41 d has its last instants on day B - 42 (B - 41 only
+   for a window ending exactly at midnight), so it reads flux up to day B - 2:
+   one day of slack. After a block ending at E (exclusive), a window starting at
+   E + 41 d starts its fitted truth 0.25 days earlier, on day E + 40, which reads
+   back to day E, the first day after the block: 41 is the smallest whole number
+   of days that works there. So no training target depends on flux observed
+   inside a block, and no
    ``dev_time`` window shares a date with a training window. Other dev windows
    stay ``dev`` (held out by object only).
 4. **Data end.** A row of *any* role is ``excluded`` if its window ends later
@@ -117,8 +126,15 @@ class TimeBlock:
 
     Attributes:
         phase: the solar phase the block stands for (``"declining"``, ...).
-        phase_start_utc, phase_end_utc: that phase's span, ISO UTC, end exclusive
-            (the block rule picks a quarter from it; see ``config/splits.toml``).
+        phase_start_utc, phase_end_utc: that phase's span, ISO UTC, end exclusive.
+            The block rule (``config/splits.toml``) picks the calendar quarter
+            holding the span's midpoint, phase start plus half the span's length in
+            days (declining 2016-01-01T12:00, minimum 2019-07-03T00:00, rise
+            2022-01-01T00:00, maximum 2024-01-01T12:00; the config comment gives the
+            minimum's as 2019-07-02, the same quarter), moved on to the next quarter
+            while it overlaps a validation event's exclusion window. A quarter owns
+            its first instant and not the next quarter's (``[start, end)``), so the
+            rise phase's midpoint, exactly 2022-01-01T00:00, is in Q1 2022.
         start_utc, end_utc: the block, ISO UTC, end exclusive. A window lies wholly
             inside when ``start_utc <= window start`` and ``window end <= end_utc``.
     """
