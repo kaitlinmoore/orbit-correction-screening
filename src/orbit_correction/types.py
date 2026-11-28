@@ -14,7 +14,9 @@ builds against this file, not against another component's work in progress, and
    since start), holding the model's features and its curvilinear RTN targets.
    The model's space-weather inputs are exactly the four start-of-prediction
    values in :data:`SPACE_WEATHER_MODEL_INPUTS` (approved 2026-11-23); the
-   ``obs_*`` columns are optional and only for the labeled comparison.
+   ``obs_*`` columns are optional and only for the labeled comparison. The
+   headline model's full input list is :data:`HEADLINE_MODEL_INPUTS`: the
+   absolute epoch is not an input (decided 2026-11-28).
 3. :class:`CorrectionModel`: the interface a trained correction exposes to
    screening: features in, curvilinear (R, T, N) corrections in km out.
 
@@ -258,14 +260,22 @@ class Trajectory:
 
 #: Split labels a residual row may carry. ``splits.py`` assigns them.
 #: train: training objects, windows entirely before the time cutoff (fitted on).
-#: dev: development objects, same time rule (development evaluation).
+#: dev: development objects, same time rule (development evaluation, held out by
+#: object only: training windows cover the same dates).
+#: dev_time: development objects, windows wholly inside a time block that no
+#: training window comes near (development evaluation held out by object and by
+#: time; added 2026-11-28).
 #: test: held-out objects at or after the cutoff (the confirmatory set).
 #: reserved_object: held-out objects before the cutoff.
 #: reserved_time: training objects at or after the cutoff.
 #: reserved_* rows enter neither training nor evaluation.
-#: excluded: rows removed by a rule (window crossing the cutoff, validation-event
-#: window, window ending after the last fully observed space-weather day).
-SPLIT_LABELS = ("train", "dev", "test", "reserved_object", "reserved_time", "excluded")
+#: excluded: rows removed by a rule (window ending inside the embargo before the
+#: cutoff, train window in a time block, train or dev window in a block's embargo,
+#: validation-event window, window ending after the last fully observed
+#: space-weather day).
+SPLIT_LABELS = (
+    "train", "dev", "dev_time", "test", "reserved_object", "reserved_time", "excluded"
+)
 
 
 @dataclass(frozen=True)
@@ -279,6 +289,8 @@ class ResidualColumn:
         role: ``"id"``, ``"time"``, ``"feature"``, ``"feature_observed"``
             (space weather observed over the horizon, for the labeled comparison
             only, never a headline model input), ``"label"`` or ``"target"``.
+            Only ``feature`` and ``feature_observed`` columns and ``dt_s`` may be
+            model inputs; ``time`` columns are absolute instants and are not.
         nullable: whether nulls are allowed. Missing values stay missing; they are
             never replaced by placeholders.
         doc: one-line description.
@@ -308,11 +320,13 @@ RESIDUAL_COLUMNS: tuple[ResidualColumn, ...] = (
     ResidualColumn(
         "dt_s", _F64, "s", "time", False, "time since start, SI seconds, >= 0"
     ),
-    # features: SGP4 mean elements from the element set (TLE/OMM conventions)
+    # the element set's epoch: an absolute instant, kept in the data but not a model
+    # input (role "time", decided 2026-11-28), so a model can't key on the date
     ResidualColumn(
-        "elset_epoch_tt_s", _F64, "s", "feature", False,
+        "elset_epoch_tt_s", _F64, "s", "time", False,
         "element-set epoch, TT seconds since J2000.0",
     ),
+    # features: SGP4 mean elements from the element set (TLE/OMM conventions)
     ResidualColumn("mean_motion_rev_per_day", _F64, "rev/day", "feature", False,
                    "SGP4 mean motion (Kozai, as in the element set)"),
     ResidualColumn("eccentricity", _F64, "", "feature", False, "SGP4 mean eccentricity"),
@@ -392,6 +406,26 @@ FEATURE_COLUMNS = tuple(c.name for c in RESIDUAL_COLUMNS if c.role == "feature")
 OBSERVED_FEATURE_COLUMNS = tuple(c.name for c in RESIDUAL_COLUMNS if c.role == "feature_observed")
 TARGET_COLUMNS = ("target_r_km", "target_t_km", "target_n_km")
 
+#: The headline model's inputs, explicitly (decided 2026-11-28): time since the start,
+#: the element set's SGP4 mean elements, B* and mean-motion derivative, and the four
+#: start-of-prediction space-weather values. Not the absolute epoch
+#: (``elset_epoch_tt_s``, ``start_epoch_tt_s``): with it a model could key on the date
+#: (and so on the realized space weather of that date in training targets), and test
+#: dates lie outside the training range. Not the ``obs_*`` columns (labeled
+#: comparison only).
+HEADLINE_MODEL_INPUTS = (
+    "dt_s",
+    "mean_motion_rev_per_day",
+    "eccentricity",
+    "inclination_deg",
+    "raan_deg",
+    "arg_perigee_deg",
+    "mean_anomaly_deg",
+    "bstar_per_earth_radii",
+    "mean_motion_dot",
+    *SPACE_WEATHER_MODEL_INPUTS,
+)
+
 
 def validate_residual_table(table: pa.Table) -> None:
     """Check a residual table against :data:`RESIDUAL_SCHEMA`.
@@ -450,8 +484,9 @@ class CorrectionModel(Protocol):
     Attributes:
         feature_columns: the residual-schema columns the model reads. Each must
             be one of :data:`FEATURE_COLUMNS`, :data:`OBSERVED_FEATURE_COLUMNS`
-            or ``"dt_s"``. The headline model's space-weather inputs are those
-            in :data:`SPACE_WEATHER_MODEL_INPUTS`. A model that reads
+            or ``"dt_s"``. The headline model's inputs are those in
+            :data:`HEADLINE_MODEL_INPUTS` (space weather:
+            :data:`SPACE_WEATHER_MODEL_INPUTS`). A model that reads
             observed-horizon space weather is the labeled comparison variant,
             never the headline.
     """
@@ -488,8 +523,25 @@ def check_correction_output(features: pa.Table, rtn_km: np.ndarray) -> np.ndarra
 
 
 def check_feature_columns(model: CorrectionModel) -> None:
-    """Check that a model only declares columns the residual schema offers as inputs."""
+    """Check that a model only declares columns the residual schema offers as inputs.
+
+    Allowed: ``feature`` and ``feature_observed`` columns and ``dt_s``. Identifiers,
+    absolute times (``start_epoch_tt_s``, ``elset_epoch_tt_s``), labels and targets
+    are refused.
+    """
     allowed = set(FEATURE_COLUMNS) | set(OBSERVED_FEATURE_COLUMNS) | {"dt_s"}
     unknown = [c for c in model.feature_columns if c not in allowed]
     if unknown:
         raise ContractError(f"feature_columns not allowed as model inputs: {unknown}")
+
+
+def check_headline_feature_columns(model: CorrectionModel) -> None:
+    """Check that a headline model reads only :data:`HEADLINE_MODEL_INPUTS`.
+
+    Stricter than :func:`check_feature_columns`: observed-horizon space weather is
+    refused too (a model that reads it is the labeled comparison, never the headline).
+    """
+    check_feature_columns(model)
+    extra = [c for c in model.feature_columns if c not in HEADLINE_MODEL_INPUTS]
+    if extra:
+        raise ContractError(f"feature_columns not headline model inputs: {extra}")
