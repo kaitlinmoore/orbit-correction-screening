@@ -45,6 +45,14 @@ extra lag; only observed rows are read. Space weather observed over the predicti
 (`obs_*` columns) is optional and used only for a labeled comparison of how much perfect
 space-weather foresight would add.
 
+The list is explicit in `types.HEADLINE_MODEL_INPUTS` (decided 2026-11-28): `dt_s`, the six
+SGP4 mean elements, B*, the mean-motion derivative and the four as-of values. The absolute
+epoch is not an input: `elset_epoch_tt_s` and `start_epoch_tt_s` stay in the data as time
+columns, and `check_feature_columns` refuses them. With the calendar date a model could key
+on the date, and so on the realized space weather that training targets on that date
+encode, and test dates lie outside the training range. The design's "epoch" input is read
+as time since the epoch.
+
 ## Conventions
 
 - Frame GCRF, time TT seconds since J2000.0, km and km/s (`src/orbit_correction/types.py`).
@@ -66,20 +74,58 @@ By object and by time (`src/orbit_correction/splits.py`, `config/splits.toml`, a
 
 - Objects: a seeded hash per NORAD ID (seed 20261123) holds out 20% of objects; 15% of the
   rest form a development set. The ten validation-case objects are always held out.
-- Time: training and development windows (start plus 7 days) end before 2025-01-01T00:00:00
-  UTC; test rows start at or after it.
+- Time: training and development windows (start plus 7 days) end at least 41 days before
+  2025-01-01T00:00:00 UTC (by 2024-11-21T00:00 UTC; decided 2026-11-28, was: by the cutoff);
+  test rows start at or after it. A truth target depends on observed F10.7 up to 41 days
+  after its instant (Orekit reads the centred 81-day mean for the instant's day and the next
+  day), so without the embargo the last training targets would depend on flux observed in
+  the test period, the same values that drive the first test windows.
+- Time blocks (decided 2026-11-28, before any first-batch residual existed): four quarters of
+  the training period are held out in time for development evaluation, one per solar phase:
+  2016-01-01 to 2016-04-01 (declining, 2015-2016), 2019-07-01 to 2019-10-01 (minimum,
+  2018-2020), 2022-01-01 to 2022-04-01 (rise, 2021-2022) and 2024-04-01 to 2024-07-01
+  (maximum, 2023-2024). The rule: the calendar quarter holding the phase's midpoint, moved to
+  the next quarter if it overlaps a validation event's exclusion window (Q1 2024 holds the
+  TIMED / Cosmos 2221 TCA). A development object's window lying wholly inside a block is
+  labeled `dev_time`; a training object's window there is `excluded`. Around each block, a
+  training or development window must end at least 41 days before the block starts and
+  start at least 41 days after it ends (41 days ahead for the centred mean as above; 40.25
+  days back for the centred mean plus the fitted start's 0.25-day span), or it is
+  `excluded`. So no training target depends on F10.7 observed inside a block, and no
+  `dev_time` window shares a date with a training window. The 3-4 February 2022 and
+  10-11 May 2024 geomagnetic storms fall inside blocks, so training contains neither (nor the
+  41 days around them); `dev_time` error covers both.
 - Training and development windows overlapping [TCA - 7 d, TCA + 1 d] of a validation event
   are excluded.
 - Windows of any split that end later than 41 days before the end of the last fully observed
   space-weather day are excluded: beyond that day the file holds only forecasts, and the truth
   propagator's centred 81-day F10.7 mean reaches 40 days ahead (`truth_data_end_margin_days`).
 
-Row labels: `train` (fitted on), `dev` (development evaluation), `test` (held-out evaluation,
-unexamined until a confirmatory run), `reserved_object`, `reserved_time` and `excluded`.
+Row labels: `train` (fitted on), `dev` (development evaluation on unseen objects, at dates
+training also covers), `dev_time` (development evaluation on unseen objects at dates no
+training window comes near: the development stand-in for the test condition), `test`
+(held-out evaluation, unexamined until a confirmatory run), `reserved_object`,
+`reserved_time` and `excluded`.
 `reserved_object` rows (held-out objects before the cutoff) and `reserved_time` rows
 (training objects after the cutoff) enter neither training nor evaluation: each is held out
 on only one axis, so training on them would leak held-out objects or epochs, and evaluating on
 them would mix partly seen data into the held-out result.
+
+Development error is reported for `dev` and `dev_time` separately. `dev` windows share every
+date with training windows (in the fourth pool's first-batch sample all of them started on a
+day with training windows, and 79% shared the 3-hour as-of slot), so a model that learned
+each date's realized atmosphere from training targets would look better there than it can
+in the test period. `dev_time` removes that.
+
+**What "unseen object" means.** Held-out objects are unseen by NORAD ID: no row of theirs is
+trained on. They are mostly not unseen by family: most held-out objects share a launch or
+breakup with training objects, on near-identical orbits at the same dates. Declared before
+any held-out result (2026-11-28), held-out results are also reported for a stratum of
+held-out objects with no training object from the same launch: a held-out object is in it
+when no object with rows in the training set has the same launch designator (the
+`YYYY-NNN` part of the SATCAT `OBJECT_ID`, so debris from a breakup shares its parent's
+launch). The stratum is defined by this rule; its size is counted when the training set is
+fixed.
 
 ## Cheap propagator (SGP4)
 
@@ -341,7 +387,12 @@ horizon grid approved 2026-11-24 for the pilot). Contract: `RESIDUAL_SCHEMA` in 
 Measured on six fixture objects moved to 2024-06-15 (solar maximum), with truth under the
 epoch-state start rule (before the fitted start became the default): the residual at 60 s
 is 1.8-2.8 m (that rule's start offset), and the 7-day along-track residual runs from 9.7 km
-(770 km altitude) to 963 km (355 km), with R and N within a few km.
+(770 km altitude) to 963 km (355 km), with R and N within a few km. These are code checks,
+not results: the six include four objects that are held out by role (TIMED, Iridium 33,
+Cosmos 2004 and the ISS), on current element sets moved to 2024-06-15, with no test-role row
+and no pre-event element set involved. The test fixtures hold the ten validation objects
+and the ISS among 17 CelesTrak objects and are used only to check code; any diagnostic that
+informs the model uses train-role objects.
 
 ## Residual generation
 
@@ -378,6 +429,8 @@ Code: `src/orbit_correction/generation.py`; scripts `build_candidate_ids.py`,
   attached, the
   catalog filters applied with rows and objects removed reported per rule. The pool is
   built per group of NORAD IDs, which changes nothing because every rule is per object.
+  The pool manifest records the hash of every extract file read (from the fifth pool on),
+  checked against the extract manifest's output hashes where it records them.
 - **Spike rule in the element-history rules (decided 2026-11-27).** Each history rule
   skips a single element set that departs from both of its neighbours by more than that
   rule's threshold, in opposite directions (out and back), and compares the neighbours
@@ -408,6 +461,13 @@ Code: `src/orbit_correction/generation.py`; scripts `build_candidate_ids.py`,
   has one start before any has two, and a smaller stage is the first part of a larger one.
   Uniform over element sets means better-tracked periods get more starts; coverage is
   reported by year, altitude band, solar bin, eccentricity bin and split.
+- **dev_time stream (2026-11-28; share proposed).** `dev_time` windows are drawn as their
+  own stream, to a fixed share of each stage (`dev_time_share = 0.10`): position i of a
+  sample is a `dev_time` window when floor((i + 1) x share) > floor(i x share), so the first
+  n windows hold floor(n x share) of them and a smaller stage is still the first part of a
+  larger one. Each object keeps one start list over all its labels, so spacing and the cap
+  hold across both streams; within each stream, rounds work as above. Without the quota a
+  uniform draw would give few: `dev_time` starts are about 1% of eligible starts.
 - **Runs.** Chunks of windows: SGP4, its epoch states and, under the fitted start, the SGP4
   samples over the 0.25 days before each epoch (`truth_prop.fit_samples_from_elsets`) in
   the parent process (no JVM), passed to each truth job; truth in spawned workers that
@@ -420,6 +480,17 @@ Code: `src/orbit_correction/generation.py`; scripts `build_candidate_ids.py`,
   sample). A worker that dies breaks the pool (`BrokenProcessPool`): nothing of that chunk
   has been written, the chunk is retried on a fresh pool up to three attempts, and every
   crash is recorded (`crashes.jsonl`, counted in the manifest).
+- **Resume guard (2026-11-28).** A run's plan pins everything its rows depend on: the
+  window table's whole content (labels and elements included), the horizon values, the
+  residual and truth settings, the code (commit, uncommitted changes and untracked files
+  under `src/`, `scripts/` and `config/`), the hashes of every config, the space-weather
+  source and its Orekit copy, the windows file and its manifest, and the pool manifest. A
+  resume that differs in any of them is refused, and every chunk marker records the plan's
+  hash, so a replaced plan file can't adopt another run's chunks. Before anything runs, the
+  windows file must be one its sampling manifest records, the pool manifest must hash to
+  what the sampling manifest records, and the pool's filter and split configs must be the
+  repo's current ones. The space-weather copy is written once; a rerun keeps an existing
+  copy with the same bytes. Runs accept `train`, `dev` and `dev_time` windows only.
 - **Window fates.** Every sampled window gets one log record and one status: `ok`, the
   row builder's drops (`truth_error`, `truth_fit_failed` for a fitted start that did not
   converge, `sgp4_error`, `truth_reentry`, `sgp4_floor`), the conversion's refusal
@@ -428,7 +499,8 @@ Code: `src/orbit_correction/generation.py`; scripts `build_candidate_ids.py`,
   over the fit span (`fit_samples_unavailable`). A window without fit samples is never
   started some other way. The log also carries each fit's status, passes and misfit (a
   flag, `fit_rms_above_threshold`, for an RMS misfit above 1 km: kept, not dropped), and
-  each kept window's largest along-track angle and angle step. Counts by
+  each kept window's largest along-track angle and angle step, and the first and last
+  fit-sample offsets from the epoch (-21,600 s and 0 s under the fitted start). Counts by
   status, altitude band and solar bin go into the run manifest, with the code commit,
   config hashes, orekit-data commit, the space-weather copy's hash and range, the last
   observed day and the seed.
@@ -668,6 +740,33 @@ metrics are this project's code, written with AI assistance and checked by the t
 - **Pool:** objects dropped: SMA rise 770 (unchanged), SMA drop 352 (426 in `pool_v3`), inclination jump 266 (264). The filters keep 57.0 M sets of 18,558 objects (`pool_v3`: 56.6 M, 18,486): 72 objects more (38 PAY, 17 R/B, 17 DEB), none lost.
 - **Sample:** 50,000 train and dev windows on 14,690 objects (every eligible object), in rounds 1-4 (14,690 / 14,451 / 14,295 / 6,564 windows). It shares 49,808 windows with `first_batch` and contains all 5,000 `pilot_v2` windows, every one in round 1. Its daily-Ap subsample is the same 200 windows as `first_batch`'s.
 
+**Fifth pool and first-batch sample (exploratory, 2026-11-28; counts only, no generation run)**, relabeled under the time blocks and the 41-day embargoes (`pool_v5`, sample `first_batch_v5`):
+- **Pool:** the same 57.0 M element sets of 18,558 objects as `pool_v4` (every column but `split` identical; filters unchanged). Rows by label (`pool_v4` in brackets): train 26.9 M (34.5 M), dev 4.85 M (6.21 M), dev_time 0.62 M on 1,988 objects (none), excluded 9.09 M (0.83 M). Newly excluded train rows: 3.41 M inside a block, 3.68 M in a block's embargo, 0.43 M in the embargo before the cutoff; dev rows: 0.66 M in a block's embargo, 0.08 M before the cutoff. Held-out labels (test, reserved_object, reserved_time) are unchanged. An independent recomputation of the rule agrees on every row.
+- **Sample:** 50,000 windows on 14,033 objects (every eligible object): 38,156 train, 6,844 dev and 5,000 dev_time (every tenth position). dev_time by block: 770 (2016), 892 (2019), 2,035 (2022) and 1,303 (2024); each block sits in one solar bin, so dev_time's `<90` sfu windows all come from 2019 and its `>=150` sfu windows all from 2024. Latest start 2024-11-13, so every window ends at least 41 days before the cutoff. No validation object, no window inside an event window, a block's embargo or the cutoff embargo, and spacing at least 7 days per object over all labels. It shares 36,382 windows with `first_batch_v4` and contains 3,689 of the 5,000 `pilot_v2` windows.
+
 ## Limitations
 
-_To be written._
+- **Hindsight selection.** The non-maneuvering set is defined with hindsight over the whole
+  2015-2025 history, the test period included, and payloads by their SATCAT status of
+  2026-11-23. An operator could apply the history rules only up to the screening date. In
+  the fourth pool, 47 objects are excluded only by element sets at or after the cutoff, 10 of
+  them held out (498 test-eligible element sets before their first trip). Truth is
+  propagated from each element set, so a later maneuver doesn't change a window's target;
+  the effect is on which objects are in. Results describe objects with no detected maneuver
+  or unexplained jump anywhere in 2015-2025.
+- **History rules judge out-of-regime sets.** The element-history rules compare all of an
+  object's element sets, including sets the row rules reject (B* outside (0, 0.01], perigee
+  below 250 km, apogee above 2,000 km). In the fourth pool 612 of the 1,388 objects they drop
+  have no trip between two in-regime sets. Negative B* often accompanies real orbit raising,
+  so many are probably genuine maneuvers; trips on sets in terminal decay (perigee below
+  250 km) are probably noise, and remove objects about to re-enter, in the test period too.
+  Not changed.
+- **Unseen objects are unseen IDs.** Most held-out objects have siblings from the same
+  launch or breakup in training (see Splits for the declared no-sibling stratum).
+- **dev_time is small and close to its edges.** Four quarters of development-role objects
+  (15% of the non-held-out objects). A `dev_time` window near a block's start averages
+  centred-mean F10.7 days just before the block that training targets ending 41 days
+  earlier also average; the embargo keeps block-period flux out of training targets, not
+  pre-block flux out of `dev_time` targets.
+- **Fixtures** include held-out objects and are used only for code checks (see Residual
+  dataset).

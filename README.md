@@ -2,7 +2,7 @@
 
 A PhysicsNeMo model that learns the error of SGP4 against a high-fidelity numerical propagator, tested on whether corrected predictions screen low-Earth-orbit conjunctions better than uncorrected SGP4 and classical geometric filters.
 
-Status: data pipeline built (catalog, splits, SGP4 and Orekit truth propagators, curvilinear RTN residuals, the screening engine with classical filters, and residual-dataset generation); a generation pilot on real historical element sets is in progress. No model and no model results yet.
+Status: data pipeline built (catalog, splits, SGP4 and Orekit truth propagators, curvilinear RTN residuals, the screening engine with classical filters, and residual-dataset generation). Two generation pilots on real historical element sets have run; the first batch (50,000 windows, with a time-held-out development set) is sampled but not yet generated. No model and no model results yet.
 
 ## Question
 
@@ -94,12 +94,15 @@ uv run python scripts/extract_bulk_tle.py --bulk-dir data/raw/spacetrack/bulk_tl
 uv run python scripts/build_pool.py --extract-dir data/derived/pool/bulk_extract \
     --validation-json 'data/raw/spacetrack/gp_history/*.json.gz' \
     --satcat data/raw/celestrak/satcat.csv --space-weather data/raw/celestrak/SW-All.txt \
-    --start 2015-01-01 --end 2026-01-01 --out-dir data/derived/pool/pool_v4
-uv run python scripts/sample_windows.py --pool-dir data/derived/pool/pool_v4 \
+    --start 2015-01-01 --end 2026-01-01 --out-dir data/derived/pool/pool_v5
+uv run python scripts/sample_windows.py --pool-dir data/derived/pool/pool_v5 \
     --stage first_batch \
-    --space-weather data/raw/celestrak/SW-All.txt --out data/derived/windows/first_batch_v4
+    --space-weather data/raw/celestrak/SW-All.txt --out data/derived/windows/first_batch_v5
 # 4. Generation (spawned Orekit workers; resumable), the daily-Ap sensitivity run, report.
-#    Shown for the second pilot (pool_v2 and its pilot sample, before the spike rule).
+#    Shown for the second pilot (pool_v2 and its pilot sample, before the spike rule). Runs
+#    check the windows against their sampling manifest and its pool manifest (from the
+#    fifth pool on the sampling manifest records the pool's path; otherwise pass
+#    --pool-manifest), and a resume with any changed input, config or code is refused.
 uv run --group datagen python scripts/generate_residuals.py \
     --windows data/derived/windows/pilot_v2/windows.parquet \
     --space-weather data/raw/celestrak/SW-All.txt --out-root data/derived/residuals \
@@ -125,7 +128,7 @@ Engine verification (not a model result): engine check against the Aerospace/DoC
 - [`docs/methodology.md`](docs/methodology.md): approach, conventions, data, splits.
 - [`docs/changelog.md`](docs/changelog.md): every instrument and design change with its reason.
 - Contracts between components: [`src/orbit_correction/types.py`](src/orbit_correction/types.py), checked by `tests/test_contracts.py`.
-- Catalog filters and split values (approved 2026-11-23): [`config/`](config/).
+- Catalog filters and split values (approved 2026-11-23; time blocks 2026-11-28): [`config/`](config/).
 
 What is implemented here and what is library behaviour:
 - SGP4 is the `sgp4` package (Vallado's implementation). TEME to GCRF rotations and time-scale arithmetic are astropy and ERFA. This project adds the conventions and wrappers, EOP pinning and range checks, and tests against the Vallado et al. (2006) reference examples.
@@ -142,10 +145,13 @@ What is implemented here and what is library behaviour:
   - The constellation name list covers only the constellations named in `config/catalog_filters.toml`, and is tested on each object's current SATCAT name and on payloads only.
   - The element-history detector misses small maneuvers: semimajor-axis changes under about 1 km plus the drag allowance, inclination changes under 0.05 deg, and anything hidden in a long gap between element sets. Its spike rule (a single element set out and back past the threshold is skipped) also misses a maneuver undone at the very next element set.
   - The same detector also drops objects for noise: its thresholds don't depend on the gap between element sets, so slow natural drift over long gaps can trip the inclination rule, and short gaps leave little room for a clean 1 km rise. Some flagged objects trip just past a threshold. Neither a gap-aware threshold nor a margin for near-threshold trips is applied.
-- Prediction windows ending after the last fully observed space-weather day are excluded, so the most recent epochs are never used.
+- The non-maneuvering population is chosen with hindsight: the history rules see each object's whole 2015-2025 history, the test period included, and payloads are judged by their SATCAT status of 2026-11-23. They also judge sets the row rules reject (B* outside the allowed range, perigee below 250 km, apogee above 2,000 km).
+- "Unseen objects" are unseen NORAD IDs. Most held-out objects have siblings from the same launch or breakup in training; held-out results are also reported for held-out objects with no training object from the same launch (rule in `docs/methodology.md`, Splits).
+- Development evaluation comes in two kinds: `dev` (unseen objects at dates training also covers) and `dev_time` (unseen objects in four held-out quarters of 2016-2024 with a 41-day embargo either side). Only `dev_time` matches the test condition of unseen objects at unseen dates, and it is small.
+- Prediction windows ending after the last fully observed space-weather day are excluded, so the most recent epochs are never used. Training and development windows end at least 41 days before the 2025-01-01 cutoff, so no training target depends on space weather observed in the test period.
 - The space-weather file is a snapshot of final, revised values. The as-of lookup prevents reading values after the prediction start, but cannot reproduce what an operator knew in real time.
 - The test period is 2025 only for now: windows must end within the downloaded history (the 2015-2025 bulk files). 2026 will be added as a test-period extension when Space-Track publishes its 2026 file.
-- Catalog filter values and split parameters are approved (2026-11-23); generation settings (`config/generation.toml`) were approved 2026-11-25.
+- Catalog filter values and split parameters are approved (2026-11-23; time blocks and embargoes 2026-11-28); generation settings (`config/generation.toml`) were approved 2026-11-25, apart from the `dev_time` share (proposed 2026-11-28).
 
 ## AI assistance
 
