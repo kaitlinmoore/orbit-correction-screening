@@ -14,6 +14,7 @@ import pytest
 from orbit_correction.types import (
     FEATURE_COLUMNS,
     FRAME,
+    HEADLINE_MODEL_INPUTS,
     OBSERVED_FEATURE_COLUMNS,
     RESIDUAL_COLUMNS,
     RESIDUAL_SCHEMA,
@@ -26,6 +27,7 @@ from orbit_correction.types import (
     Trajectory,
     check_correction_output,
     check_feature_columns,
+    check_headline_feature_columns,
     validate_residual_table,
 )
 
@@ -190,9 +192,75 @@ def test_residual_table_rejects(edit, match):
 
 
 def test_split_labels_fixed():
+    # dev_time added 2026-11-28 (time-held-out development evaluation)
     assert SPLIT_LABELS == (
-        "train", "dev", "test", "reserved_object", "reserved_time", "excluded"
+        "train", "dev", "dev_time", "test", "reserved_object", "reserved_time", "excluded"
     )
+
+
+def test_dev_time_rows_validate():
+    t = _replace(_residual_table(), "split", pa.array(["train", "dev", "dev_time"]))
+    validate_residual_table(t)
+
+
+def test_absolute_epochs_are_not_model_inputs():
+    """The element-set epoch stays in the data as a time column, not a feature (2026-11-28)."""
+    by_name = {c.name: c for c in RESIDUAL_COLUMNS}
+    for name in ("elset_epoch_tt_s", "start_epoch_tt_s"):
+        assert by_name[name].role == "time"
+        assert by_name[name].nullable is False
+        assert name not in FEATURE_COLUMNS
+        assert RESIDUAL_SCHEMA.field(name).metadata[b"role"] == b"time"
+
+        class Dated(_ZeroModel):
+            feature_columns = ("dt_s", name)
+
+        with pytest.raises(ContractError, match=name):
+            check_feature_columns(Dated())
+        with pytest.raises(ContractError, match=name):
+            check_headline_feature_columns(Dated())
+
+
+def test_headline_model_inputs_are_explicit():
+    """The headline input list, exactly: time since start, elements, drag terms, four as-of."""
+    assert HEADLINE_MODEL_INPUTS == (
+        "dt_s",
+        "mean_motion_rev_per_day",
+        "eccentricity",
+        "inclination_deg",
+        "raan_deg",
+        "arg_perigee_deg",
+        "mean_anomaly_deg",
+        "bstar_per_earth_radii",
+        "mean_motion_dot",
+        "asof_f107_obs_sfu",
+        "asof_f107_obs_trailing81_sfu",
+        "asof_ap_daily",
+        "asof_ap_3h_last",
+    )
+    # every headline input is a schema column with an input role, and every
+    # feature-role column is a headline input
+    by_name = {c.name: c for c in RESIDUAL_COLUMNS}
+    assert all(c in by_name for c in HEADLINE_MODEL_INPUTS)
+    assert HEADLINE_MODEL_INPUTS == ("dt_s", *FEATURE_COLUMNS)
+    assert set(SPACE_WEATHER_MODEL_INPUTS) <= set(HEADLINE_MODEL_INPUTS)
+    forbidden_roles = {"id", "label", "target", "feature_observed"}
+    assert not [c for c in HEADLINE_MODEL_INPUTS if by_name[c].role in forbidden_roles]
+    assert [c for c in HEADLINE_MODEL_INPUTS if by_name[c].role == "time"] == ["dt_s"]
+
+
+def test_headline_check_refuses_observed_space_weather():
+    class Foresight(_ZeroModel):
+        feature_columns = ("dt_s", "obs_f107_obs_sfu")
+
+    check_feature_columns(Foresight())  # allowed for the labeled comparison
+    with pytest.raises(ContractError, match="obs_f107_obs_sfu"):
+        check_headline_feature_columns(Foresight())
+
+    class Headline(_ZeroModel):
+        feature_columns = HEADLINE_MODEL_INPUTS
+
+    check_headline_feature_columns(Headline())
 
 
 # ------------------------------------------------------------------ correction interface

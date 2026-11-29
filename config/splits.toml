@@ -1,7 +1,9 @@
 # Object and time split (read by orbit_correction.splits.load_split_config).
 # Every value here is an instrument: log changes in docs/changelog.md.
 #
-# Status: approved 2026-11-23. No split has been generated from real data yet.
+# Status: approved 2026-11-23; time blocks and the two 41-day embargoes approved
+# 2026-11-28 (time-held-out development evaluation), before any residual of the first
+# batch exists.
 #
 # One input lives outside this file: the last fully observed space-weather day,
 # from the space-weather file at labeling time (SpaceWeather.last_fully_observed_date),
@@ -10,7 +12,7 @@
 # day are labeled excluded.
 
 [splits]
-status = "approved 2026-11-23"
+status = "approved 2026-11-23; time blocks approved 2026-11-28"
 seed = 20261123
 
 # Share of (non-forced) objects held out entirely.
@@ -39,6 +41,24 @@ forced_heldout_norad_ids = [
 # window: 7 days before (the event's own window) and 1 day after.
 event_exclusion_days_before = 7.0
 event_exclusion_days_after = 1.0
+
+# Embargo around time blocks and before the cutoff (approved 2026-11-28). The truth
+# propagator's NRLMSISE-00 input is the file's centred 81-day F10.7 mean for the day
+# containing each instant, and Orekit reads that day's row and the next one, so a
+# target at instant t depends on observed F10.7 up to 41 days after t's day. A target
+# also depends on flux up to 40 days before each instant, and the fitted start
+# integrates truth over the 0.25 days before the window start, so it reaches back
+# 40.25 days.
+# - before: a train or dev window must END at least embargo_before_days before a time
+#   block starts, and before time_cutoff_utc (so no training target depends on flux
+#   observed inside a block or in the test period);
+# - after: a train or dev window must START at least embargo_after_days after a time
+#   block ends (so no training target depends on flux observed inside a block).
+# Equivalently, a train or dev window may not overlap (block start - before, block end
+# + after) unless it lies wholly inside the block (then dev objects' windows are
+# dev_time and train objects' windows excluded). Both are measured in whole UTC days.
+embargo_before_days = 41.0
+embargo_after_days = 41.0
 
 # Truth windows end at least this many days before the end of the last fully
 # observed space-weather day (approved 2026-11-23). Orekit's NRLMSISE-00 input uses
@@ -71,3 +91,50 @@ norad_ids = [19826, 36123]
 name = "Thor Burner 2A R/B / CZ-4 fragment"
 tca_utc = "2005-01-17T02:14:00"
 norad_ids = [7219, 26207]
+
+# Time blocks for the time-held-out development evaluation (approved 2026-11-28, before
+# any residual of the first batch existed). Development-role objects' windows lying
+# wholly inside a block are labeled dev_time: held out by object AND by time, so a
+# model can't reuse what training targets on the same dates encode about the realized
+# atmosphere. Training-role objects' windows inside a block or its embargo, and
+# development-role objects' windows in an embargo, are excluded. Other dev windows stay
+# dev (held out by object only).
+#
+# Rule: one block per solar phase, inside the training span (2015-2024). A phase is the
+# span [phase_start_utc, phase_end_utc) below; its block is the calendar quarter
+# containing the phase's midpoint, moved to the next quarter if it overlaps a
+# validation event's exclusion window [TCA - 7 d, TCA + 1 d].
+# - declining 2015-2016: midpoint 2016-01-01, quarter Q1 2016;
+# - minimum 2018-2020: midpoint 2019-07-02, quarter Q3 2019;
+# - rise 2021-2022: midpoint 2022-01-01, quarter Q1 2022 (holds the 3-4 February 2022
+#   geomagnetic storm);
+# - maximum 2023-2024: midpoint 2024-01-01, Q1 2024 holds the TIMED / Cosmos 2221 TCA
+#   (2024-02-28), so Q2 2024 (holds the 10-11 May 2024 storm).
+# tests/test_splits.py derives the blocks from the phases with this rule.
+[[splits.time_blocks]]
+phase = "declining"
+phase_start_utc = "2015-01-01T00:00:00"
+phase_end_utc = "2017-01-01T00:00:00"
+start_utc = "2016-01-01T00:00:00"
+end_utc = "2016-04-01T00:00:00"
+
+[[splits.time_blocks]]
+phase = "minimum"
+phase_start_utc = "2018-01-01T00:00:00"
+phase_end_utc = "2021-01-01T00:00:00"
+start_utc = "2019-07-01T00:00:00"
+end_utc = "2019-10-01T00:00:00"
+
+[[splits.time_blocks]]
+phase = "rise"
+phase_start_utc = "2021-01-01T00:00:00"
+phase_end_utc = "2023-01-01T00:00:00"
+start_utc = "2022-01-01T00:00:00"
+end_utc = "2022-04-01T00:00:00"
+
+[[splits.time_blocks]]
+phase = "maximum"
+phase_start_utc = "2023-01-01T00:00:00"
+phase_end_utc = "2025-01-01T00:00:00"
+start_utc = "2024-04-01T00:00:00"
+end_utc = "2024-07-01T00:00:00"
