@@ -190,7 +190,7 @@ def space_weather_dependence(parts: dict, groups: dict, dt: np.ndarray, t0: np.n
     out: dict = {}
     band = groups["altitude_band"]
     for h, hv in hz.items():
-        if hv < 86400.0 - 1.0:
+        if hv < 0.5 * 86400.0:  # 1 h: the fitted start, not drag, dominates
             continue
         at = dt == hv
         change = {float(x): space_weather_change(sw, x, hv) for x in np.unique(t0[at])}
