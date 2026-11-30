@@ -717,6 +717,155 @@ J2, J3 and J4 SGP4 uses, so the gravity theory part includes that constant diffe
 parts are defined against this project's truth: what is called drag-model difference is the
 difference from NRLMSISE-00 with A/m from B*, not from real decay.
 
+## Calibrated truth drag (exploratory)
+
+Exploratory, 2026-11-29, train-role windows only. Not the project's truth: `config/truth.toml`
+is unchanged and its area-to-mass rule is still A/m from B*. Code: the optional rules in
+`truth_prop` (`[truth.drag] area_to_mass_rule`, `calibrate_area_to_mass`), the variants
+`config/truth_variants/drag_density_ratio.toml` and `drag_decay_match.toml`,
+`scripts/dragcal_area_to_mass.py` and `scripts/dragcal_analysis.py`; outputs in
+`data/derived/dragcal/`.
+
+**Why.** With A/m from B*, truth flies SGP4's ballistic coefficient through NRLMSISE-00. B*
+was fitted with SGP4's own density model, so where that model's density exceeds NRLMSISE-00's
+truth decays far more slowly than the element set implies (the breakdown above: 40-90 times
+less drag displacement above 600 km). The calibrated rules scale the B*-derived A/m by a
+factor k, so that truth's drag at the start matches the drag the element set implies, and
+then let it respond to altitude and space weather through NRLMSISE-00:
+
+    A/m = k * 2 B* / (Cd rho0)
+
+**Two rules** (both from SGP4 states at or before the epoch only; the fitted start and the
+forward run then use the calibrated A/m):
+
+- *Density ratio (A, `bstar_density_ratio`).* SGP4's theory assumes the density
+  rho_SGP4(r) = rho0 ((q0 - s) / (h - s))^4, with h = r - 6378.135 km above its spherical
+  Earth, q0 = 120 km, s = 78 km (SGP4's own adjustment for perigees below 156 km) and rho0
+  the B* reference density (2.461e-8 kg/m^3), and no atmospheric rotation. The drag power
+  per unit mass is P = v . a_D = -1/2 Cd (A/m) rho |v_rel| (v_rel . v), and the semimajor
+  axis falls at da/dt = 2 a^2 P / mu. Equal orbit-averaged power under the two models
+  needs
+
+      k_A = integral rho_SGP4 |v|^3 dt / integral rho_NRLMSISE |v_rel| (v_rel . v) dt,
+
+  taken over the last revolution before the epoch (one SGP4 mean-motion period) along
+  SGP4's GCRF states at 60 s, with NRLMSISE-00 and the co-rotating atmosphere velocity as
+  Orekit gives them for truth (the run's space weather at those times). It is the
+  v^3-weighted density ratio times the atmosphere-rotation factor.
+- *Decay match (B, `bstar_decay_match`).* k_B = (SGP4's mean semimajor-axis decay over the
+  span) / (truth's drag-induced decay over the span at the B*-derived A/m). SGP4's decay is
+  read from its own mean elements (the `sgp4` library's `Satrec.am` at each sample time);
+  zonal gravity changes no mean semimajor axis, so this is SGP4's drag alone. Truth's is
+  Gauss's equation, the integral of 2 a^2 / mu (v . a_D) with truth's drag along the same
+  SGP4 states; it is linear in A/m. The span is the fit span, 0.25 days (the pipeline's
+  samples and space-weather copy cover only that).
+
+What is library behaviour: Orekit's NRLMSISE-00 density and atmosphere velocity; the
+`sgp4` library's mean elements. What is the project's: both formulas, the sampling, and
+evaluating truth's drag along SGP4's states rather than along a truth trajectory (they sit
+within about a kilometre of each other over the span, far inside a density scale height).
+The generation log does not record the A/m a run used; `dragcal_area_to_mass.py` recomputes
+it with the same function (equal to 5e-14 against the runs' own space-weather copies).
+
+**Checks** (`tests/test_truth_prop.py`, `tests/test_dragcal.py`): closed-form cases for both
+factors (a known density ratio; the co-rotating equatorial case; circular decay at constant
+density); the drag the decay match integrates equals Orekit's `DragForce` to 1e-12;
+independently of the Gauss integral, truth integrated back over the span with the
+calibrated A/m and without drag decays as SGP4's mean elements do to 0.03-2.1% (four
+cases, 350-700 km); SGP4 states after the epoch poisoned, the calibration and the run are
+unchanged, and every SGP4 time read is at or before the epoch.
+
+**Runs.** The breakdown's sample (600 windows) through `generate_residuals.py
+--truth-config` into `baseline_rerun` (the current truth, for timing and reproduction),
+`drag_density_ratio` and `drag_decay_match`, 16 workers each. The rerun reproduces the
+first batch's rows to 0.3 mm. Under A one window ends in re-entry within the 7 days, under
+B two (a 269 km debris object, k 3.0, A/m 0.055 m^2/kg; and a 358 km payload with B* 9.5e-3,
+k 6.3, A/m 0.35 m^2/kg); comparisons use the 598 windows every truth kept. The drag-free
+runs of the breakdown are reused (they don't depend on the rule).
+
+**Factor and A/m** (median, with 5-95th percentiles, by band):
+
+| band (km) | k_B | A/m from B* (m^2/kg) | calibrated A/m, B (m^2/kg) |
+|---|---|---|---|
+| 250-400 | 2.9 (1.0-10.7) | 0.0076 | 0.014 |
+| 400-600 | 6.8 (1.4-62) | 0.0049 | 0.023 |
+| 600-800 | 30 (5.3-89) | 0.0031 | 0.11 |
+| 800-1,200 | 34 (7.7-107) | 0.0019 | 0.077 |
+| 1,200-2,000 | 37 (16-88) | 0.0014 | 0.050 |
+
+k falls with solar activity (median 67 / 23 / 7.6 in the < 90 / 90-150 / >= 150 sfu bins).
+A and B agree: k_A / k_B has a median of 0.99-1.01 in every band and a 5-95th percentile
+range of 0.91-1.13, the widest at e >= 0.02. SGP4's analytic decay follows its own density
+law closely, so the decay match adds little over the density ratio beyond averaging over
+the span. Over 1 and 3 days instead of 0.25, k_B changes by a median of under 2% and a
+5-95th percentile range of 0.86-1.14 (1 day) and 0.81-1.27 (3 days): the span sets how much
+recent space weather k averages, not whether drag is observable, because both decays are
+computed, not fitted. A decay match fitted to SGP4 *positions* would need a span long enough
+for SGP4's drag drift, less what a fitted state absorbs, to exceed the gravity-only fit
+misfit: an order-of-magnitude estimate gives median 0.1 / 0.23 / 0.65 / 1.4 / 3.9 days by
+band from 250 km up, and up to 15 days at the 95th percentile at 1,200-2,000 km.
+
+**What the target becomes** (median |T|, km; p95 and R, N, solar and eccentricity bins in
+`data/derived/dragcal/report/dragcal.md`):
+
+| band (km) | 1 h current / B | 1 d current / B | 7 d current / A / B | 7 d p95 current / B |
+|---|---|---|---|---|
+| 250-400 | 0.53 / 0.048 | 32 / 2.0 | 1,249 / 110 / 164 | 8,684 / 1,293 |
+| 400-600 | 0.094 / 0.020 | 5.8 / 0.32 | 243 / 28 / 25 | 1,879 / 366 |
+| 600-800 | 0.020 / 0.010 | 0.94 / 0.10 | 35 / 3.8 / 4.2 | 343 / 73 |
+| 800-1,200 | 0.010 / 0.009 | 0.24 / 0.058 | 10.0 / 0.79 / 0.77 | 98 / 13 |
+| 1,200-2,000 | 0.008 / 0.008 | 0.054 / 0.045 | 0.96 / 0.32 / 0.32 | 20 / 1.2 |
+
+- **Truth's drag now follows SGP4's.** Truth's along-track drag displacement over SGP4's own
+  has a median of 0.96-1.02 at 1-7 days in every band under both rules (5-95th percentiles
+  0.75-1.33 at 7 days), against 0.32 at 250-400 km and -0.01 to 0.12 above 400 km under the
+  current rule (7 days).
+- **The target shrinks** in T by 8-13 times at 7 days below 1,200 km and 3 times above; at
+  1 hour 11 times at 250-400 km, where the fitted start no longer absorbs a large drag
+  mismatch. R and N shrink at 250-600 km (7-day medians at 250-400 km: R 5.95 to 1.24 km, N
+  0.52 to 0.21 km); above 600 km they are unchanged, and so are the gravity parts. The fitted start's misfit falls at 250-400 km (median
+  171 to 54 m) and 400-600 km (58 to 31 m); no window is flagged (5 before).
+- **What is left is the drag-model difference after the start**, now 5-12% of SGP4's own
+  drag displacement at 7 days under B (4-10% under A; median |m|, m = drag-model
+  difference T / SGP4's own drag T), and it tracks space weather: m's rank correlation
+  with the change in 3-hour ap during the window, against the fit span, is -0.46 to -0.72
+  at 3-7 days in every band, and with the change in F10.7 -0.18 to -0.59. Under the current rule both are within +-0.21. The
+  spread of the target's median across solar bins is not a clean measure of this, because
+  B* itself varies with solar activity; at 7 days it grows at 400-600 km (26-28 times across
+  bins, against 12) and 600-800 km (5.3-7.0, against 3.6), shrinks at 800-1,200 km (1.5-1.7,
+  against 3.5) and stays similar elsewhere.
+- **Which part dominates.** At 7 days the drag-model difference is still the largest part
+  (position norm) in 78-100% of windows below 800 km, in about half at 800-1,200 km, and
+  in 14-15% at 1,200-2,000 km, where the higher zonals lead (62%). At 1 day it leads in 86%
+  at 250-400 km, 55-64% at 400-600 km and in a third or fewer above.
+- **SGP4 with B* = 0 no longer beats SGP4.** From 1 day on it is closer to truth than SGP4
+  in 0-8% of windows below 800 km, 3-18% at 800-1,200 km and 24-42% at 1,200-2,000 km
+  (69-98% under the current rule); at 1 hour, where B* hardly matters, 23-46%.
+- **Cost.** Truth compute per window is unchanged within the timing noise: median 5.29 s
+  (A) and 5.33 s (B) against 5.22 s for the current rule in the same session (means 5.89,
+  5.89 and 5.93 s), the same median number of force evaluations (50,447; the step cap sets
+  it) and fit passes (3). The calibration itself takes a median 0.03 s (A) and 0.05 s (B)
+  per window.
+
+**Physical sanity.** Under the B* rule the sample's payloads have a median A/m of 0.0013
+m^2/kg and its rocket bodies 0.00056, an order of magnitude below what intact objects usually
+have (of order 0.01, not checked against a reference here). Calibrated (B): payloads 0.012
+(p95 0.052), rocket bodies 0.0083 (p95 0.045), debris 0.083 (p95 0.84). The tail is debris:
+16 windows above 1 m^2/kg, all debris, 11 of them at 1,200-2,000 km, and the largest
+(4.2 m^2/kg) a 1,434 km fragment with B* 8e-3, near the filter's limit. Four payloads exceed
+0.1 m^2/kg: a 358 km cubesat with a drag sail (0.35, plausible), a 391 km probe (0.28), and
+two at 1,239 and 1,578 km (0.87 and 0.22, implausible for those satellites). Where tracking
+barely constrains drag, B* carries other errors, and calibration multiplies them by k (up
+to 135). The B* filter (0 < B* <= 0.01, A/m <= 0.058 m^2/kg under the B* rule) therefore no
+longer bounds A/m under a calibrated rule.
+
+**Limits.** 598 windows of one sample, 120 per band, 40 per band x solar bin. The
+calibration matches truth's drag to the element set at the start only; afterwards truth
+follows NRLMSISE-00, so what remains is a difference between NRLMSISE-00's response and
+SGP4's static power law, not a difference from real decay. Calibrated truth inherits B*'s
+errors at high altitude. The interaction check of the breakdown (drag under J2-J4) was not
+rerun with calibrated drag. The decay span is limited to the fit span by the pipeline.
+
 ## Models
 
 _To be written (build steps 4 and 7)._
