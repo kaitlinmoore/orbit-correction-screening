@@ -104,6 +104,23 @@ def _run(job):
     return out
 
 
+def state_based_span_days(sgp4_decay_km: float, decay_span_s: float, a_km: float,
+                          sigma_m: float, mu_m3_s2: float = 398600.8e9) -> float | None:
+    """Span (days) over which SGP4's drag drift rises above a fit's misfit (module docstring).
+
+    SGP4's semimajor axis falls at ``adot = |decay| / span``; the along-track drift that
+    follows, ``s(t) = -(3/4) n adot t^2``, leaves an RMS of ``(3/4) n adot tau^2 /
+    sqrt(180)`` about its best straight line over ``[0, tau]`` (the part a fit of the
+    six state parameters can't absorb, to this order). Returns the tau at which that
+    RMS equals ``sigma_m``, or None without a decay or a misfit.
+    """
+    if not (sgp4_decay_km and sigma_m and decay_span_s):
+        return None
+    adot = abs(sgp4_decay_km) * 1000.0 / decay_span_s
+    n = math.sqrt(mu_m3_s2 / (a_km * 1000.0) ** 3)
+    return math.sqrt(math.sqrt(180.0) * sigma_m / (0.75 * n * adot)) / DAY
+
+
 # --------------------------------------------------------------------------------------
 # Summaries
 # --------------------------------------------------------------------------------------
@@ -322,14 +339,9 @@ def main(argv=None) -> int:
             row[f"b{d:g}d_over_b"] = kk / row["k_decay_match"] if kk and row["k_decay_match"] \
                 else None
         # order-of-magnitude span a state-based decay match would need (module docstring)
-        tau_fit = cb.get("span_s")
-        adot = (abs(cb["sgp4_side"]) * 1000.0 / tau_fit) if "sgp4_side" in cb else None
-        a_m = float(r["semimajor_axis_km"]) * 1000.0
-        n = math.sqrt(398600.8e9 / a_m**3)
-        sigma = gl["fit_rms_m"]
-        row["state_based_span_needed_d"] = (
-            math.sqrt(math.sqrt(180.0) * sigma / (0.75 * n * adot)) / DAY
-            if adot and sigma else None)
+        row["state_based_span_needed_d"] = state_based_span_days(
+            cb.get("sgp4_side"), cb.get("span_s"), float(r["semimajor_axis_km"]),
+            gl["fit_rms_m"])
         out_rows.append(row)
 
     pq.write_table(pa.Table.from_pylist(out_rows), args.out / "area_to_mass.parquet",
