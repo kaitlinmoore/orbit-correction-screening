@@ -87,12 +87,12 @@ def main() -> None:
             got = TM.load_predictions(a.out, name[n, seed])
             lo, hi = TM.fit_part_range(train, a.out, name[n, seed])
             runs.append((got, lo, hi))
-        preds[n] = {s: [g[s] for g, _, _ in runs] for s in TB.SETS}
+        preds[f"{n}"] = {s: [g[s] for g, _, _ in runs] for s in TB.SETS}
         preds[f"{n}_clamped"] = {s: [B.clamp_rtn(g[s], lo, hi) for g, lo, hi in runs]
                                  for s in TB.SETS}
         for s in TB.SETS:
             es = E.EvalSet.from_data(data, s)
-            rows += E.evaluate(es, preds[n][s], model=f"n{n}", n_boot=a.n_boot,
+            rows += E.evaluate(es, preds[f"{n}"][s], model=f"n{n}", n_boot=a.n_boot,
                                seed=a.boot_seed)
             rows += E.evaluate(es, preds[f"{n}_clamped"][s], model=f"n{n}_clamped",
                                n_boot=a.n_boot, seed=a.boot_seed)

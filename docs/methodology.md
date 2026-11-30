@@ -586,7 +586,127 @@ pipeline. How the training loader keeps such runs out is settled with the model 
 
 ## Models
 
-_To be written (build steps 4 and 7)._
+Model v1 (PhysicsNeMo) and v2 are still to come (build steps 4 and 7). What exists is the
+groundwork below: the loader, the development metrics, the baselines and a plain network.
+
+### Model inputs, targets and evaluation (development, exploratory)
+
+Code: `src/orbit_correction/dataset.py` (loader, input encoding, target scalings),
+`evaluation.py` (metrics), `baselines.py` (baselines, plain MLP, training loop); scripts
+`train_baselines.py`, `train_mlp.py`, `learning_curve.py`. Experiment records (config,
+seed, data run and hashes, code commit, metrics, predictions) under `data/derived/models/`.
+The network code, the loader, the metrics and the baselines are this project's own; the
+network layers, Adam and the learning-rate scheduler are PyTorch's.
+
+- **Data served.** A residual run is read only if its plan pins the current
+  `config/splits.toml` and `config/residuals.toml`, it is not under `_superseded/`, it is
+  the baseline truth (not `dailyap`), and every chunk verifies against its marker. The
+  `split` column is read alone first: any label but `train`, `dev` or `dev_time` refuses
+  the run before a feature or target is read. Windows are relabeled with the current
+  split code at load and any difference is refused. A model receives a table of exactly
+  the columns it declares, after `types.check_headline_feature_columns`. The pilots' runs
+  are kept out twice over (location and an older `splits.toml`). All results below are
+  on `first_batch_v5`: 38,076 train, 6,832 `dev` and 4,987 `dev_time` windows (770, 892,
+  2,027 and 1,298 in the declining, minimum, rise and maximum blocks), 199 horizons each.
+  No test-role or held-out row is read.
+- **Inputs.** The 13 headline inputs, encoded for the network: dt as dt / 7 d and
+  log(dt / 60 s); RAAN, argument of perigee and mean anomaly as sine and cosine;
+  log10 B*; asinh of the mean-motion derivative over its train median magnitude; the
+  rest as is; all standardised on train (17 columns). No other input.
+- **Targets.** R, T, N in km (cheap minus truth). Four target scalings for the loss were
+  compared, each fitted on train: `raw_km` (raw-km MSE), `band_horizon` (mean and sd per
+  altitude band x horizon x component; the band recomputed from mean motion and
+  eccentricity, so it is available without labels), `asinh` (asinh(y / s), s the train
+  median |y| per component, then standardised) and `horizon_norm` (y over the train RMS
+  per horizon and component). Predictions go back to km before any metric.
+- **Error of a correction.** e = y - y_hat, as |e_R|, |e_T|, |e_N| and the curvilinear
+  norm. **These are curvilinear RTN errors, not Cartesian miss distances**: T and N are
+  arcs at the SGP4 radius, so for large along-track errors the norm exceeds the chord
+  between corrected and truth positions. Miss distances, and what a correction does to
+  screening, come with the screening step.
+- **Statistics.** Median, 95th percentile and maximum of the norm, median of each
+  component, and the share of windows a correction makes worse than SGP4 (|e| > |y|),
+  at the grid horizons nearest 1 h, 1 d, 3 d and 7 d, by altitude band, solar bin and
+  eccentricity bin. `dev_time` is reported per block and block-averaged (the mean over
+  the blocks holding the stratum), and `dev` beside it. In `first_batch_v5` each block
+  falls in one solar bin (declining and rise: 90-150 sfu; minimum: <90; maximum:
+  >=150), so on `dev_time` the solar-bin strata are the blocks themselves, and solar
+  activity and the block's other traits (its years, its population) can't be told apart. 95% bootstrap intervals resample objects with replacement (500 draws, the
+  same for every model). Three training seeds per configuration: the value is the seed
+  mean, with the spread over seeds and the interval of the seed mean.
+- **Baselines.** Zero correction (SGP4). SGP4 plus a constant along-track drift rate,
+  T = c dt, per altitude band x solar bin x eccentricity bin, fitted on train by pooled
+  least squares or as the median of each window's own rate; per band; and, as evidence
+  for the form only, a constant along-track acceleration T = a dt^2 (median fit). A plain
+  PyTorch MLP (4 x 256, SiLU, 202,755 parameters) with no PhysicsNeMo parts.
+- **Training.** Adam, lr 1e-3, batches of 16,384 rows. Each run holds out a seeded 10%
+  of its own train objects for early stopping (by object; by hash, so nested subsets keep
+  nested fitting parts) and fits the scalings and the network on the rest. Validation
+  every 2,000 steps, learning rate x0.3 after 2 evaluations without a 0.1% improvement,
+  stop after 6, cap 100,000 steps, best checkpoint kept. `dev` and `dev_time` are scored
+  only. Each record gives the stopping step and whether the cap was hit.
+
+**Results (exploratory; `dev_time` block-averaged median of the curvilinear norm, km;
+mean ± sd over three seeds; intervals in `data/derived/models/*/report.md`).**
+
+| band (km) | horizon | SGP4 | drift (median) | MLP raw_km | MLP band_horizon | MLP asinh, clamped | MLP horizon_norm |
+|---|---|---|---|---|---|---|---|
+| 250-400 | 1 h | 0.54 | 6.75 | 2.6 ± 0.5 | 0.12 ± 0.003 | 0.086 ± 0.004 | 0.089 ± 0.01 |
+| 250-400 | 1 d | 28.3 | 145 | 7.1 ± 0.8 | 6.8 ± 0.3 | 4.2 ± 0.9 | 4.6 ± 0.3 |
+| 250-400 | 7 d | 1,124 | 1,014 | 188 ± 2 | 383 ± 30 | 225 ± 50 | 193 ± 26 |
+| 400-600 | 1 d | 4.29 | 27.3 | 2.3 ± 0.6 | 0.56 ± 0.03 | 0.34 ± 0.03 | 0.72 ± 0.09 |
+| 400-600 | 7 d | 167 | 159 | 13 ± 1 | 28 ± 2 | 15 ± 2 | 38 ± 4 |
+| 600-800 | 1 d | 0.94 | 4.6 | 1.9 ± 0.8 | 0.094 ± 0.001 | 0.093 ± 0.004 | 0.40 ± 0.08 |
+| 600-800 | 7 d | 36.3 | 29.2 | 3.9 ± 1.2 | 3.0 ± 0.4 | 1.5 ± 0.2 | 25 ± 13 |
+| 800-1200 | 7 d | 8.47 | 7.79 | 2.8 ± 1.5 | 0.71 ± 0.05 | 0.51 ± 0.07 | 22 ± 18 |
+| 1200-2000 | 1 h | 0.019 | 0.019 | 2.4 ± 1.0 | 0.0025 ± 0.0001 | 0.012 ± 0.003 | 0.016 ± 0.003 |
+| 1200-2000 | 7 d | 0.77 | 0.61 | 3.7 ± 2.4 | 0.36 ± 0.01 | 0.34 ± 0.02 | 25 ± 22 |
+| all | 1 h | 0.040 | 0.20 | 2.1 ± 0.8 | 0.0040 ± 0.0001 | 0.012 ± 0.001 | 0.018 ± 0.005 |
+| all | 1 d | 0.75 | 3.06 | 2.1 ± 0.9 | 0.096 ± 0.002 | 0.089 ± 0.005 | 0.44 ± 0.1 |
+| all | 7 d | 29.6 | 22.2 | 4.1 ± 1.5 | 2.4 ± 0.2 | 1.46 ± 0.05 | 26 ± 14 |
+
+- **The constant-drift baseline barely helps in any form tried.** With the least-squares
+  rate it is worse than SGP4 at every band and horizon (all windows at 1 d: 6.8 km
+  against 0.75 km): the rate is pulled by the heavy tail and, being linear, overshoots
+  at short horizons a residual that grows faster than linearly. The median rate is
+  better only at 7 d (22.2 against 29.6 km, all windows). The quadratic shape tracks SGP4
+  at short horizons and is a little better from 1 d (26.0 km at 7 d). After the fitted
+  start, the residual is not a constant drift.
+- **The scaling sets which rows the network serves.** `raw_km` and `horizon_norm`
+  leave high orbits worse than SGP4 (at 1,200-2,000 km and 7 d, 3.7 and 25 km against
+  0.77 km; `raw_km` is worse than SGP4 at 1 h in every band), because the low band's
+  large residuals dominate the loss. `band_horizon` is best at 1 h (0.004 km against
+  0.012 for `asinh`, all windows); from 1 d on `asinh` is best, or within the intervals
+  of the best, in every band, except at 7 d in 250-400 km and 400-600 km, where `raw_km`
+  leads (188 and 13 km against 225 and 15 km) with overlapping intervals.
+- **`asinh` has a tail hazard.** Its inverse is `sinh`, so a modest overshoot in scaled
+  space becomes an enormous residual: on `dev`, the largest 7-day corrected norm was
+  2.8e8 km (seed mean; one seed reached 8.3e8 km), on `dev_time` 1.5e5 km, against
+  2.0e4 km for SGP4 itself. Clipping predictions to the train targets' range per
+  component (`baselines.clamp_rtn`, applied after training, scored as a separate variant)
+  removes this without changing any median (largest 7-day norm 6.9e3 km on `dev_time`,
+  1.7e4 km on `dev`). With the clip, `asinh` also makes the fewest windows worse than
+  SGP4: 2.7% at 7 d on `dev_time`, against 11% for `band_horizon`, 20% for `raw_km` and
+  49% for `horizon_norm`.
+- **dev against dev_time.** As a ratio to SGP4 on the same windows, `asinh` (clamped)
+  leaves 4.9% of SGP4's 7-day median error on both sets, and 16% on `dev` against 12%
+  on `dev_time` at 1 d. These medians show no sign of the date memorisation the time
+  blocks guard against. The sets differ in population (the rise and maximum blocks hold
+  most of the `dev_time` windows), so raw values are not comparable across them.
+- **Learning curve** (`asinh`, nested subsets of 5,000, 10,000, 25,000 and 38,076 train
+  windows, three seeds; paired ratios of the clamped medians on the same object
+  resamples). From 10,000 to 25,000 windows, `dev_time` 7-day error falls by a third
+  (ratio 0.63 [0.61, 0.68]). From 25,000 to 38,076 it is flat at 1 d (1.00 [0.98, 1.02])
+  and falls by about 8% at 7 d (0.92 [0.87, 0.96]), mostly at 400-800 km; 250-400 km is
+  too noisy to say (0.90 [0.72, 1.61]). The intervals reflect object resampling only:
+  the spread over seeds at 25,000 windows (sd 0.43 km on 1.59 km at 7 d) is of the same
+  size as the change. Two of the six runs at the two largest sizes hit the 100,000-step
+  cap (25,000 seed 2; 38,076 seed 1), so the top point may be slightly undertrained.
+  `dev` shows the same pattern (0.93 [0.90, 0.96] at 7 d).
+- **Limits.** One network size, one recipe, three seeds; early stopping on a loss in each
+  scaling's own space, so the scalings also differ in what stopping optimised. The
+  clipped variant was scored after the fact. `dev_time` is small (4,987 windows, 253 at
+  250-400 km) and is expected to read a little better than test (Splits).
 
 ## Screening and metrics
 
