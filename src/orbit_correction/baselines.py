@@ -422,3 +422,24 @@ def fit_mlp(train: D.ResidualData, scaling: str, cfg: TrainConfig, *, seed: int,
     log.update({"scaling": scaling, "train_windows": train.n_windows,
                 "encoder": encoder.state(), "scaler": scaler.state()})
     return model, log
+
+
+def target_range(train: D.ResidualData) -> tuple[np.ndarray, np.ndarray]:
+    """Per-component minimum and maximum of the train targets (km), for :func:`clamp_rtn`."""
+    if np.any(train.split != "train"):
+        raise ValueError("the clamp range comes from train windows only")
+    y = train.targets.reshape(-1, 3)
+    return y.min(axis=0), y.max(axis=0)
+
+
+def clamp_rtn(pred_km: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """Predictions clipped per component to ``[lo, hi]`` (the train targets' range).
+
+    A post-hoc guard against a network extrapolating far past anything it was trained
+    on. Under the ``asinh`` scaling the inverse is ``sinh``, so a modest overshoot in
+    scaled space becomes an exponentially large residual in km; clipping in km to the
+    train range is the same as clipping the scaled output to its train range, because
+    each scaling is monotone per component. Evidence for the scaling decision, not a
+    default: trained models are scored both ways.
+    """
+    return np.clip(pred_km, lo, hi)

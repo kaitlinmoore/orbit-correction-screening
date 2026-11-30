@@ -172,6 +172,11 @@ def test_mlp_training_script_runs_without_the_jvm(tmp_path, run):
     for key in ('"plan_sha256"', '"configs_sha256"', '"code"', '"seed": 0', '"metrics"'):
         assert key in rec
     assert (out / "report.md").is_file()
+    # rescoring from the saved predictions gives the clamped variant too, without training
+    code = code.replace('"--steps", "20"', '"--steps", "20", "--rescore"')
+    res = _run_blocked(code, tmp_path)
+    assert res.returncode == 0, res.stderr
+    assert "mlp_asinh_clamped" in (out / "report.md").read_text()
 
 
 # ---- the plain MLP -------------------------------------------------------------------
@@ -299,3 +304,14 @@ def test_early_stopping_stops_on_a_plateau_before_the_cap(tmp_path):
     _, log = B.fit_mlp(train, "raw_km", cfg, seed=0, device="cpu")
     assert not log["hit_step_cap"]
     assert log["best_step"] == 10 and log["stop_step"] == 10 * (1 + cfg.patience)
+
+
+def test_clamp_to_the_train_range(data):
+    train = data.only("train")
+    lo, hi = B.target_range(train)
+    y = train.targets.reshape(-1, 3)
+    np.testing.assert_array_equal(lo, y.min(axis=0))
+    pred = np.array([[1e9, -1e9, 0.0]])
+    np.testing.assert_array_equal(B.clamp_rtn(pred, lo, hi)[0], [hi[0], lo[1], 0.0])
+    with pytest.raises(ValueError):
+        B.target_range(data)

@@ -16,11 +16,13 @@ correction changes a miss distance or a screening decision.
 
 How it is summarised:
 
-* **Statistics** (:data:`STATISTICS`): median and 95th percentile of the norm, and the
-  median of each component's absolute error, over windows at one horizon. Quantiles
-  are the inverted-CDF kind (``numpy.quantile(method="inverted_cdf")``: the smallest
-  value whose share of windows at or below it reaches q), so the bootstrap's weighted
-  version is the same estimator.
+* **Statistics** (:data:`STATISTICS`): median, 95th percentile and maximum of the norm,
+  and the median of each component's absolute error, over windows at one horizon.
+  Quantiles are the inverted-CDF kind (``numpy.quantile(method="inverted_cdf")``: the
+  smallest value whose share of windows at or below it reaches q), so the bootstrap's
+  weighted version is the same estimator. Plus ``share_worse``: the share of windows
+  whose corrected norm is larger than SGP4's own (``|e| > |y|``), the windows a
+  correction makes worse; medians alone hide a correction that ruins a few windows.
 * **Strata**: all windows, altitude band, solar-activity bin, eccentricity bin.
 * **Sets**: ``dev`` (unseen objects, training dates) and ``dev_time`` (unseen objects,
   dates no training window comes near). ``dev_time`` is reported per time block and
@@ -48,10 +50,15 @@ import numpy as np
 STATISTICS: dict[str, tuple[int, float]] = {
     "median_norm": (3, 0.5),
     "p95_norm": (3, 0.95),
+    "max_norm": (3, 1.0),
     "median_abs_r": (0, 0.5),
     "median_abs_t": (1, 0.5),
     "median_abs_n": (2, 0.5),
 }
+
+#: Statistics that are not quantiles: name -> description. ``share_worse`` is the
+#: (window-weighted) share of windows with ``|e| > |y|`` at the horizon.
+SHARE_STATISTICS = ("share_worse",)
 
 #: Reporting horizons: the grid points nearest these (the 199-point grid has no exact
 #: 1 h, 1 d or 3 d; first_batch_v5 uses 3,610 s, 85,584 s, 260,064 s and 604,800 s).
@@ -63,13 +70,19 @@ STRATA = ("all", "altitude_band", "solar_activity_bin", "eccentricity_bin")
 
 
 def residual_errors(targets: np.ndarray, predictions: np.ndarray) -> np.ndarray:
-    """``|e_R|, |e_T|, |e_N|`` and the curvilinear norm, (W, H, 4), with ``e = y - y_hat``."""
+    """Errors with ``e = y - y_hat``, (W, H, 5).
+
+    Columns: ``|e_R|, |e_T|, |e_N|``, the curvilinear norm ``|e|``, and 1.0 where the
+    correction made the window worse than SGP4 (``|e| > |y|``), else 0.0.
+    """
     y = np.asarray(targets, dtype=np.float64)
     p = np.asarray(predictions, dtype=np.float64)
     if y.shape != p.shape or y.shape[-1] != 3:
         raise ValueError(f"targets {y.shape} and predictions {p.shape} must match, (..., 3)")
     e = y - p
-    return np.concatenate([np.abs(e), np.sqrt(np.sum(e**2, axis=-1, keepdims=True))], axis=-1)
+    norm = np.sqrt(np.sum(e**2, axis=-1, keepdims=True))
+    worse = (norm > np.sqrt(np.sum(y**2, axis=-1, keepdims=True))).astype(np.float64)
+    return np.concatenate([np.abs(e), norm, worse], axis=-1)
 
 
 def quantile(values: np.ndarray, q: float) -> float:
@@ -154,12 +167,20 @@ def _stat_rows(errors: list[np.ndarray], weights: np.ndarray, members: np.ndarra
                h_idx: Mapping[str, int], dt_s: np.ndarray) -> dict[tuple[str, str], tuple]:
     """Point (per seed), and bootstrap draws of the seed mean, for one group of windows."""
     out = {}
+    wm = weights[:, members].astype(np.float64)
+    tot = wm.sum(axis=1)
+    empty = tot == 0  # a resample that drew none of this group's objects: no value
+    safe = np.where(empty, 1.0, tot)
     for hk, h in h_idx.items():
         for sname, (col, q) in STATISTICS.items():
             pts = np.array([quantile(e[members, h, col], q) for e in errors])
             boots = np.mean([weighted_quantiles(e[members, h, col], weights[:, members], q)
                              for e in errors], axis=0)
-            out[(hk, sname)] = (pts, boots, float(dt_s[h]))
+            out[(hk, sname)] = (pts, np.where(empty, np.nan, boots), float(dt_s[h]))
+        worse = [e[members, h, 4] for e in errors]
+        pts = np.array([float(np.mean(v)) for v in worse])
+        boots = np.mean([(wm @ v) / safe for v in worse], axis=0)
+        out[(hk, "share_worse")] = (pts, np.where(empty, np.nan, boots), float(dt_s[h]))
     return out
 
 
@@ -183,7 +204,10 @@ def evaluate(es: EvalSet, predictions: Sequence[np.ndarray], *, model: str,
         ``block:<phase>`` or ``block_mean`` for ``dev_time``), ``stratum_kind``,
         ``stratum``, ``horizon``, ``dt_s``, ``n_windows``, ``n_objects``, ``statistic``,
         ``value`` (mean over seeds), ``seed_sd`` (0 for one seed), ``n_seeds``,
-        ``ci_lo``, ``ci_hi`` (95%, of the seed mean).
+        ``ci_lo``, ``ci_hi`` (95%, of the seed mean), ``n_blocks`` (``dev_time``
+        block mean: the blocks holding the stratum, averaged over; a stratum absent
+        from a block, such as the >=150 sfu bin in the solar-minimum block, is
+        averaged over the blocks that hold it).
     """
     errors = [residual_errors(es.targets, p) for p in predictions]
     weights = object_bootstrap_weights(es.norad_id, n_boot, seed)
@@ -206,13 +230,14 @@ def evaluate(es: EvalSet, predictions: Sequence[np.ndarray], *, model: str,
                 if scope.startswith("block:"):
                     per_block[scope] = res
                 rows += _rows(model, es, scope, kind, stratum, members, res)
-            if blocks and len(per_block) == len(blocks):
+            if per_block:
                 mean_res = {k: (np.mean([per_block[s][k][0] for s in per_block], axis=0),
                                 np.mean([per_block[s][k][1] for s in per_block], axis=0),
                                 per_block[next(iter(per_block))][k][2])
                             for k in next(iter(per_block.values()))}
                 members = np.flatnonzero(in_stratum & (es.time_block != ""))
-                rows += _rows(model, es, "block_mean", kind, stratum, members, mean_res)
+                rows += _rows(model, es, "block_mean", kind, stratum, members, mean_res,
+                              n_blocks=len(per_block))
     return rows
 
 
@@ -264,15 +289,17 @@ def compare(es: EvalSet, preds_a: Sequence[np.ndarray], preds_b: Sequence[np.nda
     return out
 
 
-def _rows(model, es, scope, kind, stratum, members, res) -> list[dict]:
+def _rows(model, es, scope, kind, stratum, members, res, n_blocks: int = 1) -> list[dict]:
     out = []
     n_obj = int(np.unique(es.norad_id[members]).size)
     for (hk, sname), (pts, boots, dt) in res.items():
-        lo, hi = np.quantile(boots, [0.025, 0.975])
+        # resamples that drew none of the group's objects carry NaN and are left out
+        lo, hi = np.nanquantile(boots, [0.025, 0.975])
         out.append({
             "model": model, "set": es.name, "scope": scope, "stratum_kind": kind,
             "stratum": str(stratum), "horizon": hk, "dt_s": dt,
-            "n_windows": int(members.size), "n_objects": n_obj, "statistic": sname,
+            "n_windows": int(members.size), "n_objects": n_obj, "n_blocks": n_blocks,
+            "statistic": sname,
             "value": float(np.mean(pts)), "seed_sd": float(np.std(pts, ddof=1)) if pts.size > 1
             else 0.0, "n_seeds": int(pts.size), "ci_lo": float(lo), "ci_hi": float(hi),
         })
@@ -344,7 +371,10 @@ def markdown_table(rows: Sequence[dict], *, models: Sequence[str], set_name: str
                                                   statistic=statistic)}
             if not got:
                 continue
-            n = next(iter(got.values()))["n_windows"]
+            first = next(iter(got.values()))
+            n = str(first["n_windows"])
+            if scope == "block_mean" and first.get("n_blocks", 4) < 4:
+                n += f" ({first['n_blocks']} blocks)"
             lines.append(f"| {st} | {hk} | {n} | "
                          + " | ".join(cell(got[m]) if m in got else "" for m in models) + " |")
     return "\n".join(lines)

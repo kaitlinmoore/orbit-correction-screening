@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train_baselines as TB  # noqa: E402
 import train_mlp as TM  # noqa: E402
 
+from orbit_correction import baselines as B  # noqa: E402
 from orbit_correction import dataset as D  # noqa: E402
 from orbit_correction import evaluation as E  # noqa: E402
 
@@ -48,6 +49,8 @@ def main() -> None:
     TM.add_train_args(p)
     p.add_argument("--scaling", required=True, choices=list(D.TARGET_SCALINGS))
     p.add_argument("--sizes", nargs="+", default=["5000", "10000", "25000", "all"])
+    p.add_argument("--rescore", action="store_true",
+                   help="don't train: score the runs already in --out from their predictions")
     a = p.parse_args()
 
     cfg = TM.config_from(a)
@@ -56,45 +59,63 @@ def main() -> None:
     sizes = parse_sizes(a.sizes, train_all.n_windows)
     software = E.software_record()
     subsets = {seed: D.nested_window_subsets(train_all, sizes, seed) for seed in a.seeds}
-    preds = {n: {s: [] for s in TB.SETS} for n in sizes}
+    name = {(n, seed): f"n{n}_seed{seed}" for n in sizes for seed in a.seeds}
+    if not a.rescore:
+        for n in sizes:
+            for seed in a.seeds:
+                TM.train_one(data, train_all.select(subsets[seed][n]), a.scaling, seed, cfg,
+                             a.out, device=a.device, n_boot=a.n_boot, boot_seed=a.boot_seed,
+                             software=software, name=name[n, seed],
+                             extra={"learning_curve": {"size": n, "subset_seed": seed,
+                                                       "sizes": sizes}})
     stops = []
     for n in sizes:
         for seed in a.seeds:
-            train = train_all.select(subsets[seed][n])
-            got = TM.train_one(data, train, a.scaling, seed, cfg, a.out, device=a.device,
-                               n_boot=a.n_boot, boot_seed=a.boot_seed, software=software,
-                               name=f"n{n}_seed{seed}",
-                               extra={"learning_curve": {"size": n, "subset_seed": seed,
-                                                         "sizes": sizes}})
-            for s in TB.SETS:
-                preds[n][s].append(got[s])
-            rec = json.loads((a.out / f"n{n}_seed{seed}" / "record.json").read_text())
-            t = rec["training"]
+            t = json.loads((a.out / name[n, seed] / "record.json").read_text())["training"]
             stops.append({"size": n, "seed": seed, "fit_windows": t["fit_windows"],
                           "val_windows": t["val_windows"], "stop_step": t["stop_step"],
                           "best_step": t["best_step"], "best_val_loss": t["best_val_loss"],
                           "hit_step_cap": t["hit_step_cap"]})
 
-    rows, ratios = [], []
+    # every size scored from the saved predictions, raw and clamped to its fitting part's
+    # target range; paired ratios between consecutive sizes on the same bootstrap draws
+    rows, ratios, preds = [], [], {}
     for n in sizes:
+        runs = []
+        for seed in a.seeds:
+            train = train_all.select(subsets[seed][n])
+            got = TM.load_predictions(a.out, name[n, seed])
+            lo, hi = TM.fit_part_range(train, a.out, name[n, seed])
+            runs.append((got, lo, hi))
+        preds[n] = {s: [g[s] for g, _, _ in runs] for s in TB.SETS}
+        preds[f"{n}_clamped"] = {s: [B.clamp_rtn(g[s], lo, hi) for g, lo, hi in runs]
+                                 for s in TB.SETS}
         for s in TB.SETS:
-            rows += E.evaluate(E.EvalSet.from_data(data, s), preds[n][s], model=f"n{n}",
+            es = E.EvalSet.from_data(data, s)
+            rows += E.evaluate(es, preds[n][s], model=f"n{n}", n_boot=a.n_boot,
+                               seed=a.boot_seed)
+            rows += E.evaluate(es, preds[f"{n}_clamped"][s], model=f"n{n}_clamped",
                                n_boot=a.n_boot, seed=a.boot_seed)
     for s in TB.SETS:
         es = E.EvalSet.from_data(data, s)
         for small, big in zip(sizes[:-1], sizes[1:], strict=True):
-            for r in E.compare(es, preds[small][s], preds[big][s], n_boot=a.n_boot,
-                               seed=a.boot_seed):
-                ratios.append({**r, "a_size": small, "b_size": big})
+            for variant in ("", "_clamped"):
+                for r in E.compare(es, preds[f"{small}{variant}"][s], preds[f"{big}{variant}"][s],
+                                   n_boot=a.n_boot, seed=a.boot_seed):
+                    ratios.append({**r, "a_size": small, "b_size": big,
+                                   "variant": variant.strip("_") or "raw"})
     (a.out / "summary.json").write_text(json.dumps({"rows": rows, "ratios": ratios,
                                                     "sizes": sizes, "stopping": stops}))
+    (a.out / "scored_with.json").write_text(json.dumps(software, indent=1))
 
     models = [f"n{n}" for n in sizes]
     lines = [f"# Learning curve, plain MLP ({a.scaling}), on {data.info.run_id}", ""]
     lines += [f"- {c}" for c in TB.CAVEATS] + [
         f"- Sizes (train windows) {sizes}, nested per seed; seeds {a.seeds}; config "
         f"{cfg.record()}; same recipe and step cap at every size (each size includes its "
-        f"{cfg.val_fraction:.0%} early-stopping objects); misfit mode {a.misfit}.", ""]
+        f"{cfg.val_fraction:.0%} early-stopping objects); misfit mode {a.misfit}.",
+        "- `_clamped`: predictions clipped per component to the run's fitting-part target "
+        "range (post hoc).", ""]
     lines += ["### Early stopping per run", "",
               "| size | seed | fit windows | validation windows | stop step | best step | "
               "best validation loss | hit the step cap |", "|---|---|---|---|---|---|---|---|"]
@@ -102,19 +123,21 @@ def main() -> None:
               f"{r['stop_step']} | {r['best_step']} | {r['best_val_loss']:.4g} | "
               f"{r['hit_step_cap']} |" for r in stops] + [""]
     for s, scope in (("dev_time", "block_mean"), ("dev", "all")):
-        for stat in ("median_norm", "p95_norm"):
-            lines += [f"### {s} ({scope}), by altitude band ({stat}, km)", "",
-                      E.markdown_table(rows, models=models, set_name=s, scope=scope,
-                                       kind="altitude_band", statistic=stat), ""]
+        for stat in ("median_norm", "p95_norm", "share_worse", "max_norm"):
+            for variant in ("", "_clamped"):
+                lines += [f"### {s} ({scope}), by altitude band ({stat}{variant}, km)", "",
+                          E.markdown_table(rows, models=[m + variant for m in models],
+                                           set_name=s, scope=scope, kind="altitude_band",
+                                           statistic=stat), ""]
         lines += [f"### {s} ({scope}), all windows (median_norm, km)", "",
                   E.markdown_table(rows, models=models, set_name=s, scope=scope, kind="all"), ""]
     lines += ["### Paired ratio of median norm, larger size over the next smaller one", "",
               "Below 1: error still falls. Interval from the same object resamples for both.",
-              "", "| set | sizes | stratum | horizon | smaller | larger | ratio [95%] |",
-              "|---|---|---|---|---|---|---|"]
+              "", "| set | variant | sizes | stratum | horizon | smaller | larger | ratio [95%] |",
+              "|---|---|---|---|---|---|---|---|"]
     for r in ratios:
-        lines.append(f"| {r['set']} | {r['a_size']} -> {r['b_size']} | {r['stratum']} | "
-                     f"{r['horizon']} | {E._fmt(r['a'])} | {E._fmt(r['b'])} | "
+        lines.append(f"| {r['set']} | {r['variant']} | {r['a_size']} -> {r['b_size']} | "
+                     f"{r['stratum']} | {r['horizon']} | {E._fmt(r['a'])} | {E._fmt(r['b'])} | "
                      f"{r['ratio']:.3f} [{r['ci_lo']:.3f}, {r['ci_hi']:.3f}] |")
     (a.out / "report.md").write_text("\n".join(lines) + "\n")
     print(f"wrote {a.out / 'report.md'}")

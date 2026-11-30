@@ -27,8 +27,10 @@ def _es(errors_by_window, *, name="dev_time", ids=None, blocks=None, bands=None,
 def test_errors_are_absolute_components_and_curvilinear_norm():
     y = np.array([[[3.0, 4.0, 12.0]]])
     p = np.array([[[0.0, 0.0, 0.0]]])
-    np.testing.assert_allclose(E.residual_errors(y, p)[0, 0], [3, 4, 12, 13])
+    np.testing.assert_allclose(E.residual_errors(y, p)[0, 0], [3, 4, 12, 13, 0])
     np.testing.assert_allclose(E.residual_errors(y, y)[0, 0], 0.0)
+    # a correction that overshoots makes the window worse than SGP4
+    np.testing.assert_allclose(E.residual_errors(y, 3 * y)[0, 0], [6, 8, 24, 26, 1])
     with pytest.raises(ValueError):
         E.residual_errors(y, p[..., :2])
 
@@ -152,3 +154,31 @@ def test_paired_ratio_of_halved_errors_is_one_half_on_every_draw():
     for r in rows:
         assert r["ratio"] == pytest.approx(0.5)
         assert r["ci_lo"] == pytest.approx(0.5) and r["ci_hi"] == pytest.approx(0.5)
+
+
+def test_share_worse_and_max():
+    es = _es([1.0, 2.0, 3.0, 4.0], name="dev", blocks=[""] * 4)
+    pred = np.zeros_like(es.targets)
+    pred[0, :, 1] = 5.0  # window 0: error |1 - 5| = 4 > 1, worse
+    pred[1, :, 1] = 1.0  # window 1: error 1 < 2, better
+    rows = E.evaluate(es, [pred], model="m", n_boot=50)
+    pick = {r["statistic"]: r for r in E.select(rows, scope="all", stratum_kind="all",
+                                                 horizon="7 d")}
+    assert pick["share_worse"]["value"] == 0.25
+    assert 0.0 <= pick["share_worse"]["ci_lo"] <= 0.25 <= pick["share_worse"]["ci_hi"] <= 1.0
+    assert pick["max_norm"]["value"] == 4.0
+
+
+def test_block_mean_over_the_blocks_that_hold_a_stratum():
+    es = _es([1, 2, 10, 20], blocks=["rise", "rise", "minimum", "minimum"],
+             bands=["400-600", "250-400", "400-600", "400-600"])
+    rows = E.evaluate(es, [np.zeros_like(es.targets)], model="z", n_boot=20)
+    low = E.select(rows, scope="block_mean", stratum_kind="altitude_band", stratum="250-400",
+                   horizon="7 d", statistic="median_norm")[0]
+    assert low["value"] == 2.0 and low["n_blocks"] == 1
+    mid = E.select(rows, scope="block_mean", stratum_kind="altitude_band", stratum="400-600",
+                   horizon="7 d", statistic="median_norm")[0]
+    assert mid["value"] == (1 + 10) / 2 and mid["n_blocks"] == 2
+    md = E.markdown_table(rows, models=["z"], set_name="dev_time", scope="block_mean",
+                          kind="altitude_band")
+    assert "(1 blocks)" in md

@@ -74,9 +74,14 @@ def report_sections(rows: list[dict], models: list[str]) -> list[str]:
         out += [f"### dev, by {kind} (median curvilinear norm, km)", "",
                 E.markdown_table(rows, models=models, set_name="dev", scope="all", kind=kind),
                 ""]
-    out += ["### dev_time, block-averaged, by altitude band (95th percentile of the norm, km)",
-            "", E.markdown_table(rows, models=models, set_name="dev_time", scope="block_mean",
-                                 kind="altitude_band", statistic="p95_norm"), ""]
+    for stat, what in (("p95_norm", "95th percentile of the norm, km"),
+                       ("max_norm", "largest norm, km"),
+                       ("share_worse", "share of windows the correction makes worse than SGP4")):
+        for s in ("dev_time", "dev"):
+            scope = "block_mean" if s == "dev_time" else "all"
+            out += [f"### {s} ({scope}), by altitude band ({what})", "",
+                    E.markdown_table(rows, models=models, set_name=s, scope=scope,
+                                     kind="altitude_band", statistic=stat), ""]
     for stat in ("median_abs_r", "median_abs_t", "median_abs_n"):
         out += [f"### dev_time, block-averaged, by altitude band ({stat}, km)", "",
                 E.markdown_table(rows, models=models, set_name="dev_time", scope="block_mean",
@@ -89,6 +94,10 @@ CAVEATS = [
     "residual minus the prediction: not Cartesian miss distances, which come with screening.",
     "Cells: value (mean over seeds) ± spread over seeds (sample sd, when there are several) "
     "[95% bootstrap interval of the seed mean, objects resampled with replacement].",
+    "dev_time block means average the blocks that hold the stratum (n blocks beside the "
+    "window count when fewer than four).",
+    "share_worse: share of windows whose corrected norm exceeds SGP4's own; max_norm: the "
+    "largest corrected norm (its interval is that of a maximum, read loosely).",
     "dev_time is the development stand-in for the test condition; it is expected to read a "
     "little better than test error (methodology, Splits). dev shares every date with training.",
     "No test-role or held-out row is read.",

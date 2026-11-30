@@ -87,8 +87,8 @@ def train_one(data: D.ResidualData, train: D.ResidualData, scaling: str, seed: i
 
 def run_scaling(data: D.ResidualData, train: D.ResidualData, scaling: str, seeds: list[int],
                 cfg: B.TrainConfig, out: Path, *, device: str, n_boot: int, boot_seed: int,
-                software: dict, sets=TB.SETS) -> tuple[list[dict], dict[str, list]]:
-    """Train one scaling for every seed; return the seeds-pooled rows and the predictions."""
+                software: dict, sets=TB.SETS) -> dict[str, list[np.ndarray]]:
+    """Train one scaling for every seed (each run written); return the predictions."""
     preds: dict[str, list[np.ndarray]] = {s: [] for s in sets}
     for seed in seeds:
         got = train_one(data, train, scaling, seed, cfg, out, device=device, n_boot=n_boot,
@@ -96,11 +96,7 @@ def run_scaling(data: D.ResidualData, train: D.ResidualData, scaling: str, seeds
                         sets=sets)
         for s in sets:
             preds[s].append(got[s])
-    pooled = []
-    for s in sets:
-        pooled += E.evaluate(E.EvalSet.from_data(data, s), preds[s], model=f"mlp_{scaling}",
-                             n_boot=n_boot, seed=boot_seed)
-    return pooled, preds
+    return preds
 
 
 def add_train_args(p: argparse.ArgumentParser) -> None:
@@ -128,6 +124,55 @@ def config_from(a: argparse.Namespace) -> B.TrainConfig:
                          patience=a.patience)
 
 
+def load_predictions(out: Path, name: str) -> dict[str, np.ndarray]:
+    """A run's saved predictions per set, (W, H, 3) km, as float64."""
+    with np.load(out / name / "predictions.npz") as z:
+        return {k: z[k].astype(np.float64) for k in z.files}
+
+
+def fit_part_range(train: D.ResidualData, out: Path, name: str) -> tuple[np.ndarray, np.ndarray]:
+    """The train-target range of a run's fitting part (its train windows minus its
+    early-stopping objects, recomputed from the seed and fraction in its record)."""
+    rec = json.loads((out / name / "record.json").read_text())
+    frac, seed = rec["config"]["val_fraction"], rec["seed"]
+    fit = train.select(~D.object_holdout(train.norad_id, frac, seed)) if frac > 0 else train
+    return B.target_range(fit)
+
+
+def pooled_rows(data: D.ResidualData, runs: dict[str, tuple[D.ResidualData, list[str]]],
+                out: Path, *, n_boot: int, boot_seed: int) -> list[dict]:
+    """Score each model from its runs' saved predictions, seeds pooled, raw and clamped.
+
+    ``runs`` maps a model label to (its train windows, its run names, one per seed).
+    Each label is scored as is and as ``<label>_clamped`` (predictions clipped to the
+    run's fitting-part target range, ``baselines.clamp_rtn``).
+    """
+    rows = []
+    for label, (train, names) in runs.items():
+        preds = [load_predictions(out, n) for n in names]
+        ranges = [fit_part_range(train, out, n) for n in names]
+        for s in TB.SETS:
+            es = E.EvalSet.from_data(data, s)
+            raw = [p[s] for p in preds]
+            rows += E.evaluate(es, raw, model=label, n_boot=n_boot, seed=boot_seed)
+            clamped = [B.clamp_rtn(p, lo, hi) for p, (lo, hi) in zip(raw, ranges, strict=True)]
+            rows += E.evaluate(es, clamped, model=f"{label}_clamped", n_boot=n_boot,
+                               seed=boot_seed)
+    return rows
+
+
+def stopping_table(out: Path, names: list[str]) -> list[str]:
+    lines = ["### Early stopping per run", "",
+             "| run | fit windows | validation windows | stop step | best step | "
+             "best validation loss | hit the step cap |", "|---|---|---|---|---|---|---|"]
+    for name in names:
+        t = json.loads((out / name / "record.json").read_text())["training"]
+        bvl = "" if t["best_val_loss"] is None else f"{t['best_val_loss']:.4g}"
+        lines.append(f"| {name} | {t['fit_windows']} | {t['val_windows']} | "
+                     f"{t['stop_step']} | {t['best_step']} | {bvl} | {t['hit_step_cap']} |")
+    return lines + [""]
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     add_train_args(p)
@@ -135,35 +180,35 @@ def main() -> None:
                    choices=list(D.TARGET_SCALINGS))
     p.add_argument("--train-windows", type=int, default=None)
     p.add_argument("--subset-seed", type=int, default=0)
+    p.add_argument("--rescore", action="store_true",
+                   help="don't train: score the runs already in --out from their predictions")
     a = p.parse_args()
 
     cfg = config_from(a)
     data = D.load_residual_run(a.run, misfit=a.misfit)
     train = train_subset(data.only("train"), a.train_windows, a.subset_seed)
     software = E.software_record()
+    if not a.rescore:
+        for scaling in a.scalings:
+            run_scaling(data, train, scaling, a.seeds, cfg, a.out, device=a.device,
+                        n_boot=a.n_boot, boot_seed=a.boot_seed, software=software)
     rows = []
     for name, model in TB.baseline_models(train).items():
         rows += TB.score(data, model, name, n_boot=a.n_boot, boot_seed=a.boot_seed)[0]
-    for scaling in a.scalings:
-        rows += run_scaling(data, train, scaling, a.seeds, cfg, a.out, device=a.device,
-                            n_boot=a.n_boot, boot_seed=a.boot_seed, software=software)[0]
+    runs = {f"mlp_{s}": (train, [f"{s}_seed{k}" for k in a.seeds]) for s in a.scalings}
+    rows += pooled_rows(data, runs, a.out, n_boot=a.n_boot, boot_seed=a.boot_seed)
     (a.out / "summary.json").write_text(json.dumps(rows))
-    models = ["zero", "drift_band_solar_ecc"] + [f"mlp_{s}" for s in a.scalings]
+    (a.out / "scored_with.json").write_text(json.dumps(software, indent=1))
+    models = ["zero", "drift_band_solar_ecc_median"] + [
+        m for s in a.scalings for m in (f"mlp_{s}", f"mlp_{s}_clamped")]
     lines = [f"# Plain MLP, target scalings compared, on {data.info.run_id}", ""]
     lines += [f"- {c}" for c in TB.CAVEATS] + [
         f"- Train windows {train.n_windows}; seeds {a.seeds}; config {cfg.record()}; "
-        f"misfit mode {a.misfit}.", ""]
-    lines += ["### Early stopping per run", "",
-              "| run | fit windows | validation windows | stop step | best step | "
-              "best validation loss | hit the step cap |", "|---|---|---|---|---|---|---|"]
-    for scaling in a.scalings:
-        for seed in a.seeds:
-            t = json.loads((a.out / f"{scaling}_seed{seed}" / "record.json").read_text())
-            t = t["training"]
-            bvl = "" if t["best_val_loss"] is None else f"{t['best_val_loss']:.4g}"
-            lines.append(f"| {scaling}_seed{seed} | {t['fit_windows']} | {t['val_windows']} | "
-                         f"{t['stop_step']} | {t['best_step']} | {bvl} | {t['hit_step_cap']} |")
-    lines += [""] + TB.report_sections(rows, models)
+        f"misfit mode {a.misfit}.",
+        "- `_clamped`: the same runs' predictions clipped per component to the range of "
+        "their fitting part's train targets (post hoc; evidence only).", ""]
+    lines += stopping_table(a.out, [n for _, ns in runs.values() for n in ns])
+    lines += TB.report_sections(rows, models)
     (a.out / "report.md").write_text("\n".join(lines))
     print(f"wrote {a.out / 'report.md'}")
 
