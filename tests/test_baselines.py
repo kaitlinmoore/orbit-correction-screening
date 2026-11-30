@@ -158,7 +158,8 @@ def test_mlp_training_script_runs_without_the_jvm(tmp_path, run):
         import sys, runpy
         sys.argv = ["train_mlp.py", "--run", {str(run.run_dir)!r}, "--out", {str(out)!r},
                     "--scalings", "asinh", "--seeds", "0", "--steps", "20", "--batch", "64",
-                    "--hidden", "16", "--layers", "2", "--n-boot", "5", "--device", "cpu"]
+                    "--hidden", "16", "--layers", "2", "--n-boot", "5", "--device", "cpu",
+                    "--val-fraction", "0.3", "--eval-every", "5"]
         runpy.run_path("scripts/train_mlp.py", run_name="__main__")
         bad = [m for m in sys.modules if m.split(".")[0].lower() in ("jpype", "orekit")]
         assert not bad, bad
@@ -181,7 +182,8 @@ def test_mlp_training_script_runs_without_the_jvm(tmp_path, run):
 @pytest.mark.parametrize("scaling", list(D.TARGET_SCALINGS))
 def test_plain_mlp_learns_a_drift_on_cpu(data, scaling):
     train = data.only("train")
-    cfg = B.TrainConfig(hidden=32, layers=2, steps=300, batch=128, lr=3e-3, log_every=100)
+    cfg = B.TrainConfig(hidden=32, layers=2, steps=300, batch=128, lr=3e-3, log_every=100,
+                        val_fraction=0.0)
     model, log = B.fit_mlp(train, scaling, cfg, seed=0, device="cpu")
     assert log["history"][-1]["loss"] < log["history"][0]["loss"]
     assert log["train_windows"] == train.n_windows
@@ -195,12 +197,55 @@ def test_plain_mlp_learns_a_drift_on_cpu(data, scaling):
 @pytest.mark.model
 def test_plain_mlp_is_seeded(data):
     train = data.only("train")
-    cfg = B.TrainConfig(hidden=8, layers=1, steps=20, batch=32, log_every=10)
+    cfg = B.TrainConfig(hidden=8, layers=1, steps=20, batch=32, log_every=10, val_fraction=0.3,
+                        eval_every=5)
     a = train.predict(B.fit_mlp(train, "raw_km", cfg, seed=3, device="cpu")[0])
     b = train.predict(B.fit_mlp(train, "raw_km", cfg, seed=3, device="cpu")[0])
     c = train.predict(B.fit_mlp(train, "raw_km", cfg, seed=4, device="cpu")[0])
     np.testing.assert_array_equal(a, b)
     assert not np.array_equal(a, c)
+
+
+@needs_torch
+@pytest.mark.model
+def test_early_stopping_holds_out_train_objects_and_keeps_the_best_checkpoint(tmp_path):
+    r = F.write_run(tmp_path / "es", n_train=40, n_dev=3, n_dev_time=3)
+    train = D.load_residual_run(r.run_dir).only("train")
+    cfg = B.TrainConfig(hidden=16, layers=2, steps=400, batch=64, lr=3e-2, log_every=50,
+                        val_fraction=0.25, eval_every=20, patience=3)
+    model, log = B.fit_mlp(train, "asinh", cfg, seed=1, device="cpu")
+    held = D.object_holdout(train.norad_id, 0.25, 1)
+    assert log["val_windows"] == held.sum() > 0
+    assert log["fit_windows"] == (~held).sum() and log["train_windows"] == train.n_windows
+    assert log["stop_step"] <= cfg.steps
+    if log["hit_step_cap"]:
+        assert log["stop_step"] == cfg.steps
+    vals = [e["val_loss"] for e in log["validation"]]
+    assert log["best_val_loss"] == min(vals)
+    assert log["best_step"] == log["validation"][int(np.argmin(vals))]["step"]
+    if not log["hit_step_cap"]:
+        assert log["stop_step"] - log["best_step"] >= cfg.patience * cfg.eval_every
+    # the kept network is the best checkpoint: its validation loss is the best one
+    import torch
+
+    val = train.select(held)
+    x, z, w = B._device_rows(val, model.encoder, model.scaler, D.default_band_edges(), "cpu")
+    with torch.no_grad():
+        got = float(torch.sum(w * torch.sum((model.net(x) - z) ** 2, dim=1)) / torch.sum(w))
+    assert got == pytest.approx(log["best_val_loss"], rel=1e-5)
+
+
+def test_early_stopping_objects_are_seeded_and_nested():
+    ids = np.arange(1, 2001)
+    m = D.object_holdout(ids, 0.1, seed=3)
+    assert 150 < m.sum() < 250
+    np.testing.assert_array_equal(m, D.object_holdout(ids, 0.1, seed=3))
+    assert not np.array_equal(m, D.object_holdout(ids, 0.1, seed=4))
+    sub = ids[::3]  # an object is held out in every subset it appears in
+    np.testing.assert_array_equal(D.object_holdout(sub, 0.1, seed=3), m[::3])
+    rep = np.repeat(ids[:50], 3)  # all windows of an object fall on one side
+    mr = D.object_holdout(rep, 0.5, seed=0).reshape(50, 3)
+    assert np.all(mr == mr[:, :1])
 
 
 @needs_torch
@@ -241,3 +286,16 @@ def test_quadratic_shape_recovers_a_known_acceleration(data):
     assert all(v == pytest.approx(2e-9, rel=1e-12) for v in m.rates_km_s.values())
     np.testing.assert_allclose(train.predict(m)[..., 1], train.targets[..., 1], rtol=1e-12)
     assert "rates_km_per_day2" in m.state()
+
+
+@needs_torch
+@pytest.mark.model
+def test_early_stopping_stops_on_a_plateau_before_the_cap(tmp_path):
+    # a learning rate of zero never improves: stop after `patience` evaluations
+    r = F.write_run(tmp_path / "flat", n_train=40, n_dev=3, n_dev_time=3)
+    train = D.load_residual_run(r.run_dir).only("train")
+    cfg = B.TrainConfig(hidden=8, layers=1, steps=10000, batch=32, lr=0.0, lr_final=0.0,
+                        log_every=10, val_fraction=0.25, eval_every=10, patience=4)
+    _, log = B.fit_mlp(train, "raw_km", cfg, seed=0, device="cpu")
+    assert not log["hit_step_cap"]
+    assert log["best_step"] == 10 and log["stop_step"] == 10 * (1 + cfg.patience)

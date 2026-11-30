@@ -803,6 +803,23 @@ def rows_of(data: ResidualData) -> dict[str, np.ndarray]:
     return cols
 
 
+def object_holdout(norad_id: np.ndarray, fraction: float, seed: int) -> np.ndarray:
+    """Mask of windows whose object falls in a seeded ``fraction`` of objects.
+
+    The draw is per object, ``sha256("<seed>:earlystop:<NORAD ID>")`` read as in
+    ``splits.object_draw``, so an object is held out in every subset it appears in: the
+    fitting parts of nested subsets stay nested. Used for early stopping inside a
+    training run, on train-split windows only.
+    """
+    import hashlib
+
+    ids = np.asarray(norad_id, dtype=np.int64)
+    uniq, inv = np.unique(ids, return_inverse=True)
+    draw = np.array([int.from_bytes(hashlib.sha256(f"{seed}:earlystop:{int(i)}".encode())
+                                    .digest()[:8], "big") / 2.0**64 for i in uniq])
+    return (draw < fraction)[inv]
+
+
 def nested_window_subsets(train: ResidualData, sizes: Sequence[int], seed: int
                           ) -> dict[int, np.ndarray]:
     """Nested subsets of train windows: each size's windows contain every smaller size's.

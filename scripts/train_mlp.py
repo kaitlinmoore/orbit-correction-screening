@@ -5,13 +5,16 @@
         --out data/derived/models/scaling_comparison \\
         --scalings raw_km band_horizon asinh horizon_norm --seeds 0 1 2
 
-For each scaling (``dataset.TARGET_SCALINGS``) and seed: fit the input encoder and the
-target scaler on the train windows, train the network for a fixed number of steps
-(``baselines.TrainConfig``; no early stopping, so nothing is chosen on a development
-set), predict ``dev`` and ``dev_time``, and write the run's record and predictions to
-``<out>/<scaling>_seed<k>/``. Then score each scaling with all its seeds together (seed
-mean, spread over seeds, bootstrap interval of the seed mean, objects resampled) beside
-the non-network baselines, and write ``report.md`` and ``summary.json``.
+For each scaling (``dataset.TARGET_SCALINGS``) and seed: hold out a seeded 10% of the
+train objects for early stopping, fit the input encoder and the target scaler on the
+rest, train the network (``baselines.TrainConfig``: step cap, learning-rate cuts and
+stopping on the held-out objects' loss, best checkpoint kept; ``dev`` and ``dev_time``
+are only scored, never used to stop or to choose a checkpoint), predict ``dev`` and
+``dev_time``, and write the run's record and predictions to ``<out>/<scaling>_seed<k>/``.
+Then score each scaling with all its seeds together (seed mean, spread over seeds,
+bootstrap interval of the seed mean, objects resampled) beside the non-network
+baselines, and write ``report.md`` (with each run's stopping step and whether it hit the
+cap) and ``summary.json``.
 
 ``--train-windows N`` trains on a nested subset of N train windows (by window,
 ``dataset.nested_window_subsets`` with ``--subset-seed``); the scalings are then fitted
@@ -71,8 +74,10 @@ def train_one(data: D.ResidualData, train: D.ResidualData, scaling: str, seed: i
         "train_windows": train.n_windows, "train_window_index_sha256": ids_digest,
         "training": log, "metrics": rows, **(extra or {}),
     }, preds)
-    print(f"{name}: {train.n_windows} train windows, final loss "
-          f"{log['history'][-1]['loss']:.4g}, train {log['train_wall_s']:.0f} s, "
+    print(f"{name}: {train.n_windows} train windows ({log['fit_windows']} fit, "
+          f"{log['val_windows']} validation), stopped at step {log['stop_step']} (best "
+          f"{log['best_step']}, cap hit: {log['hit_step_cap']}), best validation loss "
+          f"{log['best_val_loss']}, train {log['train_wall_s']:.0f} s, "
           f"total {time.perf_counter() - t0:.0f} s", flush=True)
     del model
     if device.startswith("cuda"):
@@ -103,11 +108,14 @@ def add_train_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
-    p.add_argument("--steps", type=int, default=d.steps)
+    p.add_argument("--steps", type=int, default=d.steps, help="step cap")
     p.add_argument("--batch", type=int, default=d.batch)
     p.add_argument("--hidden", type=int, default=d.hidden)
     p.add_argument("--layers", type=int, default=d.layers)
     p.add_argument("--lr", type=float, default=d.lr)
+    p.add_argument("--val-fraction", type=float, default=d.val_fraction)
+    p.add_argument("--eval-every", type=int, default=d.eval_every)
+    p.add_argument("--patience", type=int, default=d.patience)
     p.add_argument("--misfit", choices=D.MISFIT_MODES, default="keep")
     p.add_argument("--n-boot", type=int, default=500)
     p.add_argument("--boot-seed", type=int, default=0)
@@ -115,7 +123,9 @@ def add_train_args(p: argparse.ArgumentParser) -> None:
 
 
 def config_from(a: argparse.Namespace) -> B.TrainConfig:
-    return B.TrainConfig(hidden=a.hidden, layers=a.layers, lr=a.lr, steps=a.steps, batch=a.batch)
+    return B.TrainConfig(hidden=a.hidden, layers=a.layers, lr=a.lr, steps=a.steps,
+                         batch=a.batch, val_fraction=a.val_fraction, eval_every=a.eval_every,
+                         patience=a.patience)
 
 
 def main() -> None:
@@ -143,7 +153,17 @@ def main() -> None:
     lines += [f"- {c}" for c in TB.CAVEATS] + [
         f"- Train windows {train.n_windows}; seeds {a.seeds}; config {cfg.record()}; "
         f"misfit mode {a.misfit}.", ""]
-    lines += TB.report_sections(rows, models)
+    lines += ["### Early stopping per run", "",
+              "| run | fit windows | validation windows | stop step | best step | "
+              "best validation loss | hit the step cap |", "|---|---|---|---|---|---|---|"]
+    for scaling in a.scalings:
+        for seed in a.seeds:
+            t = json.loads((a.out / f"{scaling}_seed{seed}" / "record.json").read_text())
+            t = t["training"]
+            bvl = "" if t["best_val_loss"] is None else f"{t['best_val_loss']:.4g}"
+            lines.append(f"| {scaling}_seed{seed} | {t['fit_windows']} | {t['val_windows']} | "
+                         f"{t['stop_step']} | {t['best_step']} | {bvl} | {t['hit_step_cap']} |")
+    lines += [""] + TB.report_sections(rows, models)
     (a.out / "report.md").write_text("\n".join(lines))
     print(f"wrote {a.out / 'report.md'}")
 

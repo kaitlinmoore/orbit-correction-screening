@@ -8,7 +8,8 @@
 For each train size and seed: a nested subset of train windows (by window;
 ``dataset.nested_window_subsets`` with the seed as the subset seed, so each seed's sizes
 are nested and different seeds draw different subsets), the scalings fitted on that
-subset only, the same training recipe and step budget at every size, then ``dev_time``
+subset only (minus its early-stopping objects), the same training recipe, step cap and
+early-stopping rule at every size, then ``dev_time``
 (per block and block-averaged) and ``dev`` scored with bootstrap intervals by object.
 ``all`` is every train window. Each run is recorded under ``<out>/n<size>_seed<k>/``.
 
@@ -56,6 +57,7 @@ def main() -> None:
     software = E.software_record()
     subsets = {seed: D.nested_window_subsets(train_all, sizes, seed) for seed in a.seeds}
     preds = {n: {s: [] for s in TB.SETS} for n in sizes}
+    stops = []
     for n in sizes:
         for seed in a.seeds:
             train = train_all.select(subsets[seed][n])
@@ -66,6 +68,12 @@ def main() -> None:
                                                          "sizes": sizes}})
             for s in TB.SETS:
                 preds[n][s].append(got[s])
+            rec = json.loads((a.out / f"n{n}_seed{seed}" / "record.json").read_text())
+            t = rec["training"]
+            stops.append({"size": n, "seed": seed, "fit_windows": t["fit_windows"],
+                          "val_windows": t["val_windows"], "stop_step": t["stop_step"],
+                          "best_step": t["best_step"], "best_val_loss": t["best_val_loss"],
+                          "hit_step_cap": t["hit_step_cap"]})
 
     rows, ratios = [], []
     for n in sizes:
@@ -79,13 +87,20 @@ def main() -> None:
                                seed=a.boot_seed):
                 ratios.append({**r, "a_size": small, "b_size": big})
     (a.out / "summary.json").write_text(json.dumps({"rows": rows, "ratios": ratios,
-                                                    "sizes": sizes}))
+                                                    "sizes": sizes, "stopping": stops}))
 
     models = [f"n{n}" for n in sizes]
     lines = [f"# Learning curve, plain MLP ({a.scaling}), on {data.info.run_id}", ""]
     lines += [f"- {c}" for c in TB.CAVEATS] + [
         f"- Sizes (train windows) {sizes}, nested per seed; seeds {a.seeds}; config "
-        f"{cfg.record()}; same step budget at every size; misfit mode {a.misfit}.", ""]
+        f"{cfg.record()}; same recipe and step cap at every size (each size includes its "
+        f"{cfg.val_fraction:.0%} early-stopping objects); misfit mode {a.misfit}.", ""]
+    lines += ["### Early stopping per run", "",
+              "| size | seed | fit windows | validation windows | stop step | best step | "
+              "best validation loss | hit the step cap |", "|---|---|---|---|---|---|---|---|"]
+    lines += [f"| {r['size']} | {r['seed']} | {r['fit_windows']} | {r['val_windows']} | "
+              f"{r['stop_step']} | {r['best_step']} | {r['best_val_loss']:.4g} | "
+              f"{r['hit_step_cap']} |" for r in stops] + [""]
     for s, scope in (("dev_time", "block_mean"), ("dev", "all")):
         for stat in ("median_norm", "p95_norm"):
             lines += [f"### {s} ({scope}), by altitude band ({stat}, km)", "",

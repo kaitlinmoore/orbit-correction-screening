@@ -182,18 +182,34 @@ class ConstantAlongTrackDrift:
 class TrainConfig:
     """Training settings for the plain MLP (exploratory values, logged with every run).
 
-    A fixed budget of optimizer steps, no early stopping, so no checkpoint is chosen on
-    a development set: the development numbers are of the last step.
+    With ``val_fraction > 0`` (the default) a run holds out that share of its own train
+    objects (seeded, by object: :func:`~orbit_correction.dataset.object_holdout`) as an
+    internal validation set, fits the scalings and the network on the rest, evaluates
+    the validation loss every ``eval_every`` steps, cuts the learning rate by
+    ``lr_factor`` after ``lr_patience`` evaluations without improvement (down to
+    ``lr_final``), stops after ``patience`` evaluations without improvement or at the
+    ``steps`` cap, and keeps the best checkpoint. An improvement is a validation loss
+    below the best so far by more than ``min_rel_improvement`` of it. ``dev`` and
+    ``dev_time`` play no part in stopping or in the checkpoint choice.
+
+    With ``val_fraction = 0``: a fixed ``steps`` budget, cosine decay from ``lr`` to
+    ``lr_final``, the last step kept.
     """
 
     hidden: int = 256
     layers: int = 4
     lr: float = 1e-3
     lr_final: float = 1e-5
-    steps: int = 20000
+    steps: int = 100000
     batch: int = 16384
     weight_decay: float = 0.0
     log_every: int = 1000
+    val_fraction: float = 0.10
+    eval_every: int = 2000
+    patience: int = 6
+    lr_patience: int = 2
+    lr_factor: float = 0.3
+    min_rel_improvement: float = 1e-3
 
     def record(self) -> dict[str, Any]:
         return asdict(self)
@@ -244,45 +260,83 @@ class NetworkCorrection:
         return self.scaler.inverse(out, cols["dt_s"], band)
 
 
+def _device_rows(data: D.ResidualData, encoder: D.FeatureEncoder, scaler: D.TargetScaler,
+                 band_edges_km, device: str):
+    """Encoded inputs, scaled targets and row weights of every row, as device tensors."""
+    import torch
+
+    cols = D.rows_of(data)
+    band = D.altitude_band_index(cols["mean_motion_rev_per_day"], cols["eccentricity"],
+                                 band_edges_km)
+    x = torch.as_tensor(encoder.transform(cols), dtype=torch.float32, device=device)
+    z = torch.as_tensor(scaler.transform(data.targets.reshape(-1, 3), cols["dt_s"], band),
+                        dtype=torch.float32, device=device)
+    w = torch.as_tensor(np.repeat(data.weight, data.n_horizons), dtype=torch.float32,
+                        device=device)
+    return x, z, w
+
+
 def train_network(net, train: D.ResidualData, encoder: D.FeatureEncoder,
                   scaler: D.TargetScaler, cfg: TrainConfig, *, seed: int,
-                  device: str = "cuda", band_edges_km=None) -> tuple[NetworkCorrection, dict]:
+                  device: str = "cuda", band_edges_km=None, val: D.ResidualData | None = None,
+                  ) -> tuple[NetworkCorrection, dict]:
     """Fit ``net`` on train windows with MSE in the scaler's space; return the model and log.
 
-    The encoder and scaler must already be fitted on ``train``. Rows are drawn uniformly
-    with replacement (weighted loss by window weight), Adam with a cosine learning-rate
-    decay from ``lr`` to ``lr_final`` over ``steps``. All train rows live on the device.
+    The encoder and scaler must already be fitted on ``train`` (the fitting part, not
+    ``val``). Rows are drawn uniformly with replacement, the loss weighted by window
+    weight, Adam. With ``val`` (train-split windows of other objects): early stopping
+    and best checkpoint as in :class:`TrainConfig`; without it, a cosine schedule over
+    ``cfg.steps`` and the last step. All rows live on the device.
 
     Returns:
-        ``(model, history)``: history holds the loss every ``log_every`` steps, the
-        wall time and the device.
+        ``(model, log)``: log holds the training loss every ``log_every`` steps, the
+        validation evaluations, the stopping step, the best step and validation loss,
+        whether the cap was hit, the wall time and the device.
     """
     import torch
 
-    if np.any(train.split != "train"):
-        raise ValueError("train on train windows only")
+    if np.any(train.split != "train") or (val is not None and np.any(val.split != "train")):
+        raise ValueError("train (and validate) on train windows only")
+    if val is not None and np.intersect1d(train.norad_id, val.norad_id).size:
+        raise ValueError("validation objects must not be training objects")
     band_edges_km = tuple(band_edges_km or D.default_band_edges())
     torch.manual_seed(seed)
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
-
-    cols = D.rows_of(train)
-    band = D.altitude_band_index(cols["mean_motion_rev_per_day"], cols["eccentricity"],
-                                 band_edges_km)
-    x = torch.as_tensor(encoder.transform(cols), dtype=torch.float32, device=device)
-    z = torch.as_tensor(scaler.transform(train.targets.reshape(-1, 3), cols["dt_s"], band),
-                        dtype=torch.float32, device=device)
-    w = torch.as_tensor(np.repeat(train.weight, train.n_horizons), dtype=torch.float32,
-                        device=device)
-    del cols, band
+    x, z, w = _device_rows(train, encoder, scaler, band_edges_km, device)
+    xv = zv = wv = None
+    if val is not None:
+        xv, zv, wv = _device_rows(val, encoder, scaler, band_edges_km, device)
     net = net.to(device)
     opt = torch.optim.Adam(net.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.steps, eta_min=cfg.lr_final)
+    if val is None:
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.steps,
+                                                           eta_min=cfg.lr_final)
+    else:
+        # PyTorch cuts after more than `patience` bad evaluations: lr_patience - 1
+        sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            opt, factor=cfg.lr_factor, patience=cfg.lr_patience - 1,
+            threshold=cfg.min_rel_improvement, threshold_mode="rel", min_lr=cfg.lr_final)
+
+    def val_loss() -> float:
+        net.eval()
+        tot = torch.zeros((), device=device, dtype=torch.float64)
+        with torch.no_grad():
+            for i in range(0, xv.shape[0], 1 << 16):
+                d = net(xv[i:i + (1 << 16)]) - zv[i:i + (1 << 16)]
+                tot += torch.sum(wv[i:i + (1 << 16)] * torch.sum(d**2, dim=1)).double()
+        net.train()
+        return float(tot / torch.sum(wv).double())
+
     n = x.shape[0]
     hist: list[dict[str, float]] = []
+    evals: list[dict[str, float]] = []
+    best = {"loss": float("inf"), "step": 0, "state": None}
+    since_best = 0
     running = torch.zeros((), device=device)
     t0 = time.perf_counter()
     net.train()
+    step = 0
     for step in range(1, cfg.steps + 1):
         idx = torch.randint(0, n, (cfg.batch,), device=device, generator=gen)
         pred = net(x[idx])
@@ -291,42 +345,80 @@ def train_network(net, train: D.ResidualData, encoder: D.FeatureEncoder,
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
-        sched.step()
+        if val is None:
+            sched.step()
         running += loss.detach()
         if step % cfg.log_every == 0 or step == cfg.steps:
             k = cfg.log_every if step % cfg.log_every == 0 else step % cfg.log_every
-            hist.append({"step": step, "loss": float(running) / k, "lr": sched.get_last_lr()[0]})
+            hist.append({"step": step, "loss": float(running) / k,
+                         "lr": opt.param_groups[0]["lr"]})
             running.zero_()
+        if val is not None and (step % cfg.eval_every == 0 or step == cfg.steps):
+            vl = val_loss()
+            if not np.isfinite(vl):
+                raise FloatingPointError(f"validation loss {vl} at step {step}")
+            evals.append({"step": step, "val_loss": vl, "lr": opt.param_groups[0]["lr"]})
+            if vl < best["loss"] * (1 - cfg.min_rel_improvement):
+                best = {"loss": vl, "step": step,
+                        "state": {k: v.detach().clone() for k, v in net.state_dict().items()}}
+                since_best = 0
+            else:
+                since_best += 1
+            sched.step(vl)
+            if since_best >= cfg.patience:
+                break
     if device.startswith("cuda"):
         torch.cuda.synchronize()
     wall = time.perf_counter() - t0
-    if not np.isfinite(hist[-1]["loss"]):
-        raise FloatingPointError(f"training diverged: final loss {hist[-1]['loss']}")
+    if not hist or not np.isfinite(hist[-1]["loss"]):
+        raise FloatingPointError("training diverged")
+    if best["state"] is not None:
+        net.load_state_dict(best["state"])
     model = NetworkCorrection(net, encoder, scaler, band_edges_km, device=device)
-    return model, {"history": hist, "train_wall_s": wall, "device": device,
-                   "train_rows": int(n), "train_windows": train.n_windows,
-                   "n_parameters": int(sum(p.numel() for p in net.parameters()))}
+    return model, {
+        "history": hist, "validation": evals, "stop_step": step,
+        "hit_step_cap": bool(step == cfg.steps and since_best < cfg.patience),
+        "best_step": best["step"] if val is not None else step,
+        "best_val_loss": best["loss"] if val is not None else None,
+        "train_wall_s": wall, "device": device, "train_rows": int(n),
+        "fit_windows": train.n_windows, "val_windows": 0 if val is None else val.n_windows,
+        "fit_objects": int(np.unique(train.norad_id).size),
+        "val_objects": 0 if val is None else int(np.unique(val.norad_id).size),
+        "n_parameters": int(sum(p.numel() for p in net.parameters())),
+    }
 
 
 def fit_mlp(train: D.ResidualData, scaling: str, cfg: TrainConfig, *, seed: int,
             device: str = "cuda", net=None) -> tuple[NetworkCorrection, dict]:
-    """Fit encoder and target scaler on ``train``, then train a network on it.
+    """Fit encoder and target scaler, then train a network, on ``train``.
 
-    ``net`` defaults to :func:`build_plain_mlp` with ``cfg``'s width and depth; pass
-    another module (17 inputs, 3 outputs) to train it with the same recipe. Returns
-    the model and a log with the training history and the fitted scalings' state.
+    With ``cfg.val_fraction > 0`` the run's train windows are split by object first
+    (:func:`~orbit_correction.dataset.object_holdout` with the run's seed): the
+    scalings and the network are fitted on the fitting part, and the held-out objects
+    drive early stopping. ``net`` defaults to :func:`build_plain_mlp` with ``cfg``'s
+    width and depth; pass another module (17 inputs, 3 outputs) to train it with the
+    same recipe. Returns the model and a log with the training record and the fitted
+    scalings' state.
     """
     import torch
 
     edges = D.default_band_edges()
+    val = None
+    fit = train
+    if cfg.val_fraction > 0:
+        is_val = D.object_holdout(train.norad_id, cfg.val_fraction, seed)
+        fit, val = train.select(~is_val), train.select(is_val)
+        if val.n_windows == 0 or fit.n_windows == 0:
+            raise ValueError("the validation hold-out left no windows on one side")
     torch.manual_seed(seed)  # the network's initial weights depend on the seed
-    encoder = D.FeatureEncoder().fit(train)
-    band_w = D.altitude_band_index(train.static_column("mean_motion_rev_per_day"),
-                                   train.static_column("eccentricity"), edges)
-    scaler = D.make_scaler(scaling).fit(train, band_w)
+    encoder = D.FeatureEncoder().fit(fit)
+    band_w = D.altitude_band_index(fit.static_column("mean_motion_rev_per_day"),
+                                   fit.static_column("eccentricity"), edges)
+    scaler = D.make_scaler(scaling).fit(fit, band_w)
     if net is None:
         net = build_plain_mlp(encoder.n_encoded, hidden=cfg.hidden, layers=cfg.layers)
-    model, log = train_network(net, train, encoder, scaler, cfg, seed=seed, device=device,
-                               band_edges_km=edges)
-    log.update({"scaling": scaling, "encoder": encoder.state(), "scaler": scaler.state()})
+    model, log = train_network(net, fit, encoder, scaler, cfg, seed=seed, device=device,
+                               band_edges_km=edges, val=val)
+    log.update({"scaling": scaling, "train_windows": train.n_windows,
+                "encoder": encoder.state(), "scaler": scaler.state()})
     return model, log
