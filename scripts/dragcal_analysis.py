@@ -131,9 +131,12 @@ def bstar0_table(parts: dict, groups: dict, dt: np.ndarray, hz: dict) -> dict:
 
 
 def drag_ratio_table(parts: dict, groups: dict, dt: np.ndarray, hz: dict) -> dict:
-    """Per truth, band and horizon: truth's drag effect over SGP4's own drag displacement
-    in T, per window (median and 5-95th percentiles of the signed ratio). 1 means truth
-    reproduces the element set's drag; the B* rule gives far less above 600 km."""
+    """Per truth, band and horizon: truth's drag displacement over SGP4's own in T, per
+    window (median and 5-95th percentiles of the signed ratio). ``truth_drag`` is in the
+    residual's sign (SGP4 minus truth), so the ratio is ``-truth_drag / sgp4_own_drag``:
+    1 means truth moves along-track as SGP4's drag term does; 0 means truth has no drag.
+    At short horizons both are dominated by what the fitted start absorbs, so the ratio
+    is not a drag measure there."""
     out: dict = {}
     band = groups["altitude_band"]
     for truth, p in parts.items():
@@ -142,7 +145,7 @@ def drag_ratio_table(parts: dict, groups: dict, dt: np.ndarray, hz: dict) -> dic
                 sel = (band == b) & (dt == hv)
                 own = p["sgp4_own_drag"][sel, 1]
                 ok = np.abs(own) > 0
-                r = p["truth_drag"][sel, 1][ok] / own[ok]
+                r = -p["truth_drag"][sel, 1][ok] / own[ok]
                 q = np.percentile(r, [5, 50, 95]) if r.size else [None] * 3
                 out.setdefault(truth, {}).setdefault(b, {})[h] = {
                     "n": int(r.size), "p5": float(q[0]), "median": float(q[1]),
@@ -181,6 +184,9 @@ def main(argv=None) -> int:
     p.add_argument("--breakdown-runs", type=Path, required=True)
     p.add_argument("--runs", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--area-to-mass", type=Path, default=None,
+                   help="area_to_mass.parquet (scripts/dragcal_area_to_mass.py), to report "
+                        "the calibration of dropped windows")
     args = p.parse_args(argv)
 
     # ---- sample (as the breakdown loads it) ----
@@ -202,34 +208,69 @@ def main(argv=None) -> int:
                    sample.column("epoch_tt_s").to_pylist(), strict=True))
     win_keys = sorted(wins)
 
-    # ---- rows ----
-    base_t = BA.load_rows(args.baseline_run, wins)
+    # ---- logs first: a stronger truth drag can end a window in re-entry, which drops
+    # it; the parts are compared on the windows every truth kept, and the dropped ones
+    # are reported ----
     base_log = BA.load_log(args.baseline_run, wins)
-    brk = {short: BA.load_rows(args.breakdown_runs / rid) for rid, short in BREAKDOWN_RUNS.items()}
-    for rid, short in BREAKDOWN_RUNS.items():
-        BA.check_aligned(base_t, brk[short], rid)
     run_ids = [RERUN, *(r for r in TRUTHS.values() if r)]
-    rows = {rid: BA.load_rows(args.runs / rid) for rid in run_ids}
     logs = {rid: BA.load_log(args.runs / rid) for rid in run_ids}
     mans = {rid: json.loads((args.runs / rid / "run_manifest.json").read_text())
             for rid in run_ids}
     for rid in run_ids:
-        BA.check_aligned(base_t, rows[rid], rid)
         if set(logs[rid]) != wins:
             raise SystemExit(f"{rid}: the log doesn't cover exactly the sample's windows")
-    if len({(k[0], k[1]) for k in BA.keys_of(base_t)}) != len(wins):
+    a2m = {}
+    if args.area_to_mass:
+        for r in pq.read_table(args.area_to_mass).to_pylist():
+            a2m[(r["norad_id"], r["epoch_tt_s"])] = r
+    srow = {(r["norad_id"], r["epoch_tt_s"]): r for r in sample.to_pylist()}
+    dropped, dropped_keys = [], set()
+    for rid in run_ids:
+        for k in win_keys:
+            rec = logs[rid][k]
+            if rec["status"] != "ok":
+                dropped_keys.add(k)
+                cal = a2m.get(k, {})
+                dropped.append({
+                    "run": rid, "norad_id": k[0], "epoch_utc": rec["epoch_utc"],
+                    "status": rec["status"], "message": rec["message"],
+                    "altitude_band": rec["altitude_band"],
+                    "solar_activity_bin": rec["solar_activity_bin"],
+                    "object_type": srow[k]["object_type"],
+                    "perigee_alt_km": srow[k]["perigee_alt_km"],
+                    "eccentricity": srow[k]["eccentricity"],
+                    "bstar": srow[k]["bstar_per_earth_radii"],
+                    "k_density_ratio": cal.get("k_density_ratio"),
+                    "k_decay_match": cal.get("k_decay_match"),
+                    "a2m_decay_match": cal.get("a2m_decay_match")})
+    common = wins - dropped_keys
+    keep = np.array([(a, b) in common for a, b in zip(
+        sample.column("norad_id").to_pylist(), sample.column("epoch_tt_s").to_pylist(),
+        strict=True)])
+    sample, s0 = sample.filter(pa.array(keep)), s0.filter(pa.array(keep))
+
+    # ---- rows, on the common windows ----
+    base_t = BA.load_rows(args.baseline_run, common)
+    brk = {short: BA.load_rows(args.breakdown_runs / rid, common)
+           for rid, short in BREAKDOWN_RUNS.items()}
+    for rid, short in BREAKDOWN_RUNS.items():
+        BA.check_aligned(base_t, brk[short], rid)
+    rows = {rid: BA.load_rows(args.runs / rid, common) for rid in run_ids}
+    for rid in run_ids:
+        BA.check_aligned(base_t, rows[rid], rid)
+    if len({(k[0], k[1]) for k in BA.keys_of(base_t)}) != len(common):
         raise SystemExit("the baseline run lacks rows for some sample windows")
 
     dt = base_t.column("dt_s").to_numpy()
     grid = np.unique(dt)
     n_h = grid.size
-    if dt.size != len(wins) * n_h or not np.array_equal(dt.reshape(-1, n_h)[0], grid):
+    if dt.size != len(common) * n_h or not np.array_equal(dt.reshape(-1, n_h)[0], grid):
         raise SystemExit("rows are not one full horizon grid per window")
     hz = BA.nearest_horizons(dt)
 
     # ---- the rerun of the current truth reproduces the first batch ----
     diff = BA.rtn(rows[RERUN]) - BA.rtn(base_t)
-    repro = {"windows": len(wins),
+    repro = {"windows": len(common),
              "max_abs_diff_km": dict(zip(BA.COMPONENTS, np.abs(diff).max(axis=0).tolist(),
                                          strict=True)),
              "truth_settings_sha256_equal": mans[RERUN]["plan"]["truth_settings_sha256"]
@@ -281,7 +322,9 @@ def main(argv=None) -> int:
 
     report = {
         "sample": {"path": str(args.sample.resolve()), "windows_sha256": wman["windows_sha256"],
-                   "n_windows": len(wins), "seed": wman["seed"]},
+                   "n_windows": len(wins), "seed": wman["seed"],
+                   "n_windows_compared": len(common)},
+        "dropped_windows": dropped,
         "runs": {rid: {"label": m.get("label"), "status": m["status"],
                        "truth_config": m["truth"]["config_path"],
                        "area_to_mass_rule": m["truth"]["settings"].get("area_to_mass_rule"),
@@ -332,7 +375,16 @@ def markdown(rep: dict, hz: dict) -> list[str]:
     truths = list(TRUTHS)
     out = ["# Calibrated truth drag: what the target becomes (exploratory)", "",
            f"Sample: {rep['sample']['n_windows']} train-role windows "
-           f"(`{rep['sample']['windows_sha256'][:12]}`). Median / p95 of |.|, km.", "",
+           f"(`{rep['sample']['windows_sha256'][:12]}`); parts and targets on the "
+           f"{rep['sample']['n_windows_compared']} every truth kept. Median / p95 of |.|, km.",
+           "", "Windows a truth dropped:", "",
+           "| run | NORAD | type | epoch | band | solar bin | perigee km | e | B* | k (A / B) "
+           "| A/m (B) | status |", "|---|---|---|---|---|---|---|---|---|---|---|---|",
+           *(f"| {d['run']} | {d['norad_id']} | {d['object_type']} | {d['epoch_utc'][:10]} | "
+             f"{d['altitude_band']} | {d['solar_activity_bin']} | {d['perigee_alt_km']:.0f} | "
+             f"{d['eccentricity']:.4f} | {d['bstar']:.2e} | {fmt(d['k_density_ratio'])} / "
+             f"{fmt(d['k_decay_match'])} | {fmt(d['a2m_decay_match'])} | {d['status']} |"
+             for d in rep["dropped_windows"]), "",
            "Runs: " + "; ".join(f"`{k}` {v['status']} (rule {v['area_to_mass_rule']}, "
                                 f"commit {v['commit'][:8]}, dirty {v['dirty']})"
                                 for k, v in rep["runs"].items()), "",
@@ -354,7 +406,9 @@ def markdown(rep: dict, hz: dict) -> list[str]:
                 out.append(f"| {band if i == 0 else ''} | {h} | " + " | ".join(cells) + " |")
         out.append("")
     out += ["## Truth's drag effect over SGP4's own drag displacement (T, per window)", "",
-            "Median (p5 - p95) of the signed ratio. 1 = truth decays as the element set implies.",
+            "Median (p5 - p95) of -truth_drag / sgp4_own_drag (signed). 1 = truth moves "
+            "along-track as SGP4's drag term does, 0 = no truth drag. At 1 h both are mostly "
+            "what the fitted start absorbs.",
             "", "| band | horizon | " + " | ".join(NAMES[t] for t in truths) + " |",
             "|---|---|" + "---|" * len(truths)]
     dr = rep["truth_drag_over_sgp4_drag_T"]
