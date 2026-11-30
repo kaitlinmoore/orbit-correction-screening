@@ -2,7 +2,7 @@
 
 A PhysicsNeMo model that learns the error of SGP4 against a high-fidelity numerical propagator, tested on whether corrected predictions screen low-Earth-orbit conjunctions better than uncorrected SGP4 and classical geometric filters.
 
-Status: data pipeline built (catalog, splits, SGP4 and Orekit truth propagators, curvilinear RTN residuals, the screening engine with classical filters, and residual-dataset generation). Two generation pilots on real historical element sets have run; the first batch (50,000 windows, with a time-held-out development set) is sampled but not yet generated. No model and no model results yet.
+Status: data pipeline built (catalog, splits, SGP4 and Orekit truth propagators, curvilinear RTN residuals, the screening engine with classical filters, and residual-dataset generation). Two generation pilots on real historical element sets have run, and the first batch is generated (50,000 windows, with a time-held-out development set; 49,895 kept, 105 dropped: 75 re-entries, 28 at the SGP4 altitude floor, 2 failed fitted starts). An exploratory breakdown of SGP4's error against truth into gravity and drag parts has run on 600 train-role windows (`docs/methodology.md`). No model and no model results yet.
 
 ## Question
 

@@ -584,6 +584,139 @@ pipeline. How the training loader keeps such runs out is settled with the model 
 - **Daily-Ap minus 3-hour ap truth** on 200 windows (all `ok`; a new draw, 11 shared with the first subsample): median (p95) |T| at 7 days 9.9 km (59 km) at 250-400 km, 0.84 km (8.1 km) at 400-600 km, 6 m (0.81 km) at 600-800 km.
 - **Cost:** 5.5 windows/s on 22 workers; truth job 3.75 s median; 5,664 bytes per window. Memory in use on the machine rose from 1.5 GB idle to about 25 GB during the run (22 JVM workers and the parent; the largest single process peaked at 1.4 GB).
 
+## SGP4 minus truth: what the residual is made of (exploratory)
+
+Exploratory, 2026-11-29, train-role windows only. Code: `scripts/breakdown_sample.py`,
+`scripts/breakdown_analysis.py`, truth variants in `config/truth_variants/`; figures in
+`notebooks/sgp4_truth_breakdown.ipynb`; outputs in `data/derived/breakdown/`.
+
+**Sample.** 600 windows of the first batch (`first_batch_v5`), train role and kept by the
+baseline run (status `ok`), 10 in each altitude band x solar bin x eccentricity bin cell (60
+cells), one window per object (600 objects), seed 20261129 on a hash of each window's
+identity. Pooled figures (all, by solar bin, by eccentricity bin) weight every cell equally,
+not as the population does. Windows the baseline dropped (re-entry, the SGP4 floor, two
+failed fits; 0.2% of the batch) have no residual and are not in it.
+
+**Runs.** Every variant runs through `generate_residuals.py --truth-config` into its own run
+id, with its own manifest and resume guard; each variant file changes only the zonal degree
+and the atmosphere of `config/truth.toml` (a test checks it), and keeps the fitted start.
+
+| run | SGP4 | truth | fitted to |
+|---|---|---|---|
+| baseline (the first batch's rows) | with B* | zonals to 36 + NRLMSISE-00 | SGP4 with B* |
+| no drag | with B* | zonals to 36 | SGP4 with B* |
+| low-order, no drag | with B* | J2-J4 | SGP4 with B* |
+| low-order with drag | with B* | J2-J4 + NRLMSISE-00 | SGP4 with B* |
+| no drag, gravity-only | B* = 0 | zonals to 36 | SGP4 with B* = 0 |
+| low-order, gravity-only | B* = 0 | J2-J4 | SGP4 with B* = 0 |
+
+The gravity-only runs read a copy of the sample with B* set to 0 (SGP4 reads drag only
+through B*). They are analysis inputs; their B* column is not the element set's. All 600
+windows are `ok` in every run. Regenerating the first 60 windows with the configured truth
+reproduces the first batch's rows to 0.2 mm (the reproducibility floor).
+
+**Two splits.** Residuals are SGP4 minus truth in curvilinear RTN, in the frame of the SGP4
+state each run used. In one frame, differences of residuals are differences of the truth
+positions' curvilinear coordinates, so splits telescope exactly. The gravity-only runs are
+measured against SGP4 without drag; their truth positions are rebuilt with
+`residuals.states_from_rtn` (round trip 5e-12 km) and measured against SGP4 with B*, so
+every part below is in that one frame.
+
+- *As differences of truth variants* (SGP4 keeps B* throughout): drag part = baseline - no
+  drag; higher-zonal part = no drag - low-order; SGP4 against low-order gravity = the
+  low-order residual. This split is exact, but its third part is not SGP4's gravity theory:
+  it also holds SGP4's own drag displacement (its B* term) and the drag that the no-drag fit
+  absorbs from SGP4's decay over the fit span. At 7 days and 250-400 km its median |T| is
+  3,181 km against the baseline's 1,349 km, and its drag part has the opposite sign to the
+  baseline (signed medians -1,188 and +1,215 km).
+- *Gravity-only on both sides* (the definition of the fitted-start comparison's gravity-only
+  split, B* 0 in SGP4 and no drag in truth): **SGP4 gravity theory against J2-J4**; **higher
+  zonals J5-J36**; and the **drag-model difference**, the rest of the baseline: SGP4's own drag
+  displacement minus truth's drag effect, each with what its fitted start does with drag.
+  This is the split reported below.
+
+**Results** (median |.| over 120 windows per band at 7 days, km; p95 and the other horizons,
+solar bins and eccentricity bins in `breakdown.md`):
+
+| band (km) | baseline T | gravity theory T | higher zonals T | drag-model difference T | SGP4's own drag T | truth's drag T |
+|---|---|---|---|---|---|---|
+| 250-400 | 1,349 | 0.069 | 0.57 | 1,349 | 3,072 | 1,062 |
+| 400-600 | 243 | 0.071 | 0.64 | 243 | 352 | 46 |
+| 600-800 | 35 | 0.052 | 0.40 | 35 | 35 | 0.87 |
+| 800-1,200 | 10.0 | 0.053 | 0.34 | 9.7 | 9.5 | 0.14 |
+| 1,200-2,000 | 0.96 | 0.096 | 0.14 | 0.85 | 0.84 | 0.009 |
+
+- **Along-track is drag; the drag is mostly SGP4's.** The drag-model difference is the largest
+  part (position norm) in every window at 7 days below 600 km, in 94-99% at 600-1,200 km and
+  in 70% at 1,200-2,000 km. At 1 day it is the largest in 89-99% of windows below 800 km and
+  65% at 800-1,200 km. Above 600 km truth's drag effect is 40-90 times smaller than SGP4's own
+  drag displacement (medians), so the drag part of the target there is mostly SGP4's B* term,
+  which truth, flying the same B* through NRLMSISE-00, does not reproduce (the density ratio
+  under "Drag in the residual" above). Consequence: **SGP4 with B* set to 0** is closer to
+  truth than SGP4 is above 400 km: its 7-day median |T| is 46 km (400-600), 1.1 km (600-800),
+  0.50 km (800-1,200) and 0.30 km (1,200-2,000) against SGP4's 243, 35, 10 and 0.96 km; at
+  250-400 km, 1,061 km against 1,349 km.
+- **Space weather enters through truth's drag below 800 km.** Truth's drag effect at 7 days
+  moves with the solar bin by one to three orders of magnitude (400-600 km: 0.40 / 63 /
+  273 km in the < 90 / 90-150 / >= 150 sfu bins; 600-800 km: 0.59 / 0.45 / 6.9 km). SGP4's own
+  drag displacement also differs by bin (400-600 km: 37 / 544 / 626 km), but through B*,
+  which the element set carries at the start.
+- **Gravity is the short-horizon part and the cross-track part.** At 1 hour the gravity
+  theory part is the largest in 44-71% of windows from 600 km up. SGP4's gravity theory
+  against J2-J4 is small: at 7 days about 10 m in R, 50-100 m in T and 20-36 m in N
+  (medians), growing with eccentricity (T 47 m at e < 0.001, 245 m at e >= 0.02). The higher
+  zonals J5-J36 are larger: 7-day medians of 0.06-0.31 km in R and 0.04-0.11 km in N. At 7 days
+  they are the largest part of R from 600 km up and of N from 400 km up. SGP4 against the
+  degree-36 zonals (the sum of the two) leaves 0.36 km median |T| at 800-1,200 km (p95 0.95 km),
+  the same order as the 0.18-0.28 km the fitted-start comparison found on four objects there.
+- **How well the parts add up.** Both splits close to rounding (|baseline - sum of parts|
+  below 5e-13 km), because every part is measured in one frame. What is not additive:
+  - *Order (gravity field and drag):* the truth drag effect under degree-36 zonals minus the
+    same under J2-J4 is 0.62 km median |T| at 7 days at 250-400 km (p95 8.7 km), 25 m at
+    400-600 km and under 0.3 m above 600 km. That is 0.05% of the drag part, but at
+    250-400 km it is as large as the higher-zonal part, so there the higher zonals are not
+    separable from drag at their own size.
+  - *The fit:* the J2-J4 no-drag truth fitted to SGP4 with B* differs from the same fitted to
+    SGP4 without by 107 / 12.6 / 1.2 / 0.34 / 0.03 km (7-day median |T|, by band), about 3.5% of
+    SGP4's own drag displacement in every band, consistent with the fit span's 0.25 days
+    against a 7-day window (3.6%): for an along-track drift a t^2, a drag-free state
+    fitted over a span tau before the epoch picks up a rate error of order a tau, which over a
+    7-day window is of order tau / 7 days of the drift. This, with SGP4's own drag displacement, is what
+    the as-specified split's third part holds besides gravity.
+  - *Frame:* the gravity theory part measured against SGP4 with B* and against SGP4 without
+    differs by 6 m at the 95th percentile (7 days, 250-400 km), 0.1 m median.
+  - *Magnitudes:* the per-window ratio |baseline| / sum of |part| (position norms) has a
+    median of 0.98-1.0 at 7 days below 1,200 km (the parts barely cancel) and 0.68-0.90 at
+    1 hour (they partly do).
+- **Cross-track offset at the first horizon.** At 60 s and 250-400 km, |N| is 34 m median
+  (p95 0.74 km) in the baseline, the same with no drag in truth, and the same gravity-only
+  on both sides; with J2-J4 instead of degree 36 the median is 16 m and the p95 is unchanged.
+  So it is neither drag nor the drag-absorbing fit. The tail is the eccentric orbits: in
+  the e >= 0.02 bin the median is 143 m and the p95 0.97 km in every run, and per window
+  |N| at 60 s rises with eccentricity to about 1 km at e = 0.1 in every band below 800 km
+  (notebook, figure 4). At low eccentricity most of the small offset is the higher zonals
+  (e < 0.001: 19 m with degree 36, 3.6 m with J2-J4). It is the fitted start meeting a
+  cross-track motion of SGP4's that no zonal truth here follows; which SGP4 term is not
+  identified. The span test of the fitted-start comparison (synthetic phases and moved
+  epochs, solar maximum) gave larger median offsets than these real windows. R and T at 60 s,
+  by contrast, are drag: 62 m and 276 m median at 250-400 km in the baseline, 12 m and 8 m
+  gravity-only.
+- **Fit misfit.** The fitted start's RMS misfit at 250-400 km is 171 m median (p90 680 m) in
+  the baseline, 384 m when truth has no drag but SGP4 keeps B*, and 26 m gravity-only on both
+  sides; from 600 km up it is 18-28 m in every run. Its rank correlation with the
+  drag-model difference at 1 day is 0.75 (0.73 at 7 days), with B* 0.69, and with the
+  gravity-only misfit 0.25. The `fit_rms_above_threshold` flag (5 of the sample's windows in
+  the baseline, none gravity-only) therefore marks windows where the two drag models decay
+  most differently over the fit span. It is computed from truth, so it is not available at
+  prediction time.
+
+**Limits.** 600 windows, 120 per band and 40 per band x solar bin; percentiles of the cells
+are rough. Train-role windows of one generated batch, kept windows only. "SGP4's gravity" is
+compared with EIGEN-6S J2-J4 (with its time-variable low-degree terms), not with the WGS-72
+J2, J3 and J4 SGP4 uses, so the gravity theory part includes that constant difference. The
+parts are defined against this project's truth: what is called drag-model difference is the
+difference from NRLMSISE-00 with A/m from B*, not from real decay.
+
 ## Models
 
 _To be written (build steps 4 and 7)._
