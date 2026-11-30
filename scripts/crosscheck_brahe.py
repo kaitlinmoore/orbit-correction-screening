@@ -222,7 +222,9 @@ def main() -> None:
 
     import brahe as bh
 
-    cfg = dataclasses.replace(T.load_truth_config(), start_rule=T.EPOCH_START_RULE)
+    # an epoch-state start has no SGP4 samples to calibrate A/m from: the B* rule, named
+    cfg = dataclasses.replace(T.load_truth_config(), start_rule=T.EPOCH_START_RULE,
+                              area_to_mass_rule=T.BSTAR_AREA_TO_MASS_RULE)
     recs = Z.load_records()
     samples = [s for s in Z.sample_states(recs) if not args.quick or s[1] in QUICK]
     t0 = samples[0][2].t_tt_s[0]

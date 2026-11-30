@@ -8,9 +8,10 @@
 # settings and the eccentricity bins were approved 2026-11-25, and the fit-misfit flag
 # added then. The dev_time stream (roles and dev_time_share) was added 2026-11-28 with
 # the time-held-out development split; its share was approved 2026-11-28.
+# The area-to-mass flags were added 2026-11-29 with the calibrated area-to-mass rule.
 
 [generation]
-status = "approved 2026-11-25; dev_time_share approved 2026-11-28"
+status = "approved 2026-11-25; dev_time_share approved 2026-11-28; area-to-mass flags added 2026-11-29"
 
 [generation.sampling]
 # Seed of every draw: the order in which an object's eligible epochs are tried, the
@@ -63,3 +64,15 @@ eccentricity_edges = [0.001, 0.005, 0.02]
 # span gets the log flag "fit_rms_above_threshold" (decided 2026-11-25: a flag, not a
 # drop; the window is kept). The first pilot's fits: 34 m median RMS, 3.7 km maximum.
 fit_rms_flag_m = 1000.0
+# Area-to-mass flags (2026-11-29): flags, not caps or drops, so the kept set doesn't
+# depend on them; results are reported with and without flagged windows. The A/m truth flew (calibrated under
+# config/truth.toml's rule) above area_to_mass_flag_m2_per_kg, for any object, gives
+# the log flag "area_to_mass_above_threshold"; above intact_area_to_mass_flag_m2_per_kg
+# for an object whose SATCAT type is in intact_object_types, the flag
+# "intact_area_to_mass_above_threshold". In the breakdown's 600 train-role windows the
+# calibrated A/m was above 1 m^2/kg in 16 (all debris, 11 of them at 1,200-2,000 km)
+# and above 0.1 m^2/kg in 4 payloads; payloads' median was 0.012 and rocket bodies'
+# 0.0083 m^2/kg.
+area_to_mass_flag_m2_per_kg = 1.0
+intact_area_to_mass_flag_m2_per_kg = 0.1
+intact_object_types = ["PAY", "R/B"]

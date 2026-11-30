@@ -60,12 +60,18 @@ MU_KM = 398600.4415  # only for building synthetic states; tests use Orekit's mu
 EPOCH = T.EPOCH_START_RULE
 
 
+BSTAR = T.BSTAR_AREA_TO_MASS_RULE
+
+
 def epoch_cfg(**changes):
     """The configured truth model under the epoch-state rule, named explicitly.
 
     For tests that start truth from one state with no SGP4 fit samples; under the
-    configured (fitted) rule such a call is refused.
+    configured (fitted) rule such a call is refused. The epoch-state rules have no SGP4
+    samples to calibrate A/m from, so these configs name the B* area-to-mass rule (the
+    configured rule's calibration needs the fitted start).
     """
+    changes.setdefault("area_to_mass_rule", BSTAR)
     return dataclasses.replace(T.load_truth_config(), start_rule=EPOCH, **changes)
 
 
@@ -418,6 +424,12 @@ FIT = T.FIT_START_RULE
 
 
 def _fit_cfg(**changes):
+    """The configured truth under the fitted start with the B* area-to-mass rule (named).
+
+    The fitted start's own tests pass plain SGP4 samples and check the fit, not the
+    drag level; the calibrated rules have their own tests below.
+    """
+    changes.setdefault("area_to_mass_rule", BSTAR)
     return dataclasses.replace(T.load_truth_config(), start_rule=FIT, **changes)
 
 
@@ -454,12 +466,14 @@ def test_default_is_the_fitted_rule_with_a_quarter_day_span(tmp_path):
     # the epoch-state rules stay selectable, by name
     assert T.EPOCH_START_RULE == "preserve_sgp4_mean_motion"
     for rule in (T.EPOCH_START_RULE, "sgp4_state_direct"):
-        assert dataclasses.replace(cfg, start_rule=rule).start_rule == rule
-    # a config file written before the fitted rule (epoch rule, no fit_* keys) still
-    # loads, with its own rule
+        assert dataclasses.replace(cfg, start_rule=rule,
+                                   area_to_mass_rule=BSTAR).start_rule == rule
+    # a config file written before the fitted rule (epoch rule, no fit_* keys, and no
+    # area-to-mass rule either) still loads, with its own rules
     text = (REPO / "config" / "truth.toml").read_text()
     assert 'rule = "fit_to_sgp4_before_epoch"' in text
-    old = "\n".join(line for line in text.splitlines() if not line.startswith("fit_"))
+    old = "\n".join(line for line in text.splitlines()
+                    if not line.startswith(("fit_", "area_to_mass_rule")))
     old = old.replace('rule = "fit_to_sgp4_before_epoch"', 'rule = "preserve_sgp4_mean_motion"')
     (tmp_path / "old.toml").write_text(old)
     assert T.load_truth_config(tmp_path / "old.toml") == epoch_cfg()
@@ -485,9 +499,9 @@ def test_no_path_reaches_the_epoch_rule_by_default_or_by_fallback(tmp_path):
     """
     cfg = T.load_truth_config()
     fields = dataclasses.asdict(cfg)
-    for name in ("start_rule", "fit_span_s", "fit_step_s"):
+    for name in ("start_rule", "fit_span_s", "fit_step_s", "area_to_mass_rule"):
         del fields[name]
-    assert T.TruthConfig(**fields) == cfg  # the dataclass defaults are the configured rule
+    assert T.TruthConfig(**fields) == cfg  # the dataclass defaults are the configured rules
     text = (REPO / "config" / "truth.toml").read_text()
     no_rule = "\n".join(ln for ln in text.splitlines() if not ln.startswith("rule ="))
     (tmp_path / "no_rule.toml").write_text(no_rule)
@@ -1231,7 +1245,8 @@ from orbit_correction import truth_prop as T
 def main():
     sw = pickle.loads(open(sys.argv[1], "rb").read())
     out, recs = sys.argv[2], json.loads(open(sys.argv[3]).read())
-    cfg = dataclasses.replace(T.load_truth_config(), start_rule=T.EPOCH_START_RULE)
+    cfg = dataclasses.replace(T.load_truth_config(), start_rule=T.EPOCH_START_RULE,
+                              area_to_mass_rule=T.BSTAR_AREA_TO_MASS_RULE)
     jobs = []
     for rec, epoch in recs:
         init, bstar = T.initial_state_from_omm(rec, epoch)
@@ -1416,7 +1431,7 @@ def test_fitted_start_removes_the_phase_drift(ctx, sw_copy):
         sg = propagate_sgp4(el, grid)[0].trajectory
         samples = T.fit_samples_from_elsets(el, _fit_cfg())[0].trajectory
         for rule in (EPOCH, FIT):
-            cfg = dataclasses.replace(T.load_truth_config(), start_rule=rule)
+            cfg = epoch_cfg() if rule == EPOCH else _fit_cfg()
             kw = {"fit_samples": samples} if rule == FIT else {}
             tr = T.propagate_truth(init, row["bstar_per_earth_radii"], grid, cfg, sw_copy, **kw)
             rtn = rtn_from_states(sg.r_gcrf_km, sg.v_gcrf_km_s, tr.trajectory.r_gcrf_km)
@@ -1445,6 +1460,10 @@ def main():
     res = T.propagate_batch([job], cfg, sw, n_workers=1)[0]
     assert res.status == "ok", res.message
     assert res.start_fit is not None and res.start_fit.converged, res.start_fit
+    # the configured truth calibrates A/m in the worker
+    cal = res.area_to_mass_calibration
+    assert cal is not None and cal.rule == T.DENSITY_RATIO_AREA_TO_MASS_RULE, cal
+    assert res.area_to_mass_m2_per_kg == cal.area_to_mass_m2_per_kg
     assert not T.jvm_started() and "jpype" not in sys.modules
     print("OK", res.start_fit.iterations, res.start_fit.rms_m)
 
@@ -1529,10 +1548,22 @@ def _circular_samples(alt_km, inc_deg, n, span_s, mu=MU_KM * 1e9):
     return t, pos, vel, r, v
 
 
-def test_default_area_to_mass_rule_is_bstar():
+def test_default_area_to_mass_rule_is_the_density_ratio(tmp_path):
+    """Since 2026-11-29: the density-ratio calibration; "bstar" kept for comparison."""
     cfg = T.load_truth_config()
-    assert cfg.area_to_mass_rule == T.BSTAR_AREA_TO_MASS_RULE == "bstar"
+    assert cfg.area_to_mass_rule == T.DENSITY_RATIO_AREA_TO_MASS_RULE == DENSITY_RATIO
+    assert T.BSTAR_AREA_TO_MASS_RULE == "bstar"
     assert cfg.decay_span_s is None
+    # a file that names no rule (every file written before 2026-11-29) is the B* rule
+    text = (REPO / "config" / "truth.toml").read_text()
+    assert 'area_to_mass_rule = "bstar_density_ratio"' in text
+    old = "\n".join(ln for ln in text.splitlines() if not ln.startswith("area_to_mass_rule"))
+    (tmp_path / "old.toml").write_text(old)
+    assert T.load_truth_config(tmp_path / "old.toml") == dataclasses.replace(
+        cfg, area_to_mass_rule=BSTAR)
+    # the calibration needs the fitted start: an epoch-state rule must name "bstar"
+    with pytest.raises(ValueError, match="fitted start"):
+        dataclasses.replace(cfg, start_rule=EPOCH)
     assert (cfg.sgp4_density_q0_km, cfg.sgp4_density_s_km) == (120.0, 78.0)
     assert set(T.AREA_TO_MASS_RULES) == {"bstar", DENSITY_RATIO, DECAY_MATCH}
 

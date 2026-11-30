@@ -1,10 +1,12 @@
 # TRUTH VARIANT "no_drag" (exploratory breakdown of SGP4 minus truth, 2026-11-29).
 # No drag: EIGEN-6S zonals to degree 36, no atmosphere.
-# A copy of config/truth.toml with only the values below changed; everything else,
-# the fitted start included, is the configured truth. Not the project's truth:
-# runs with this file are labelled with the variant name and used only to split
-# the residual into parts (scripts/breakdown_analysis.py). tests/test_breakdown.py
-# checks that it differs from config/truth.toml in these fields only.
+# A copy of config/truth.toml as it was when these runs were made (area-to-mass from
+# B* alone, the rule until 2026-11-29, named explicitly below), with only the values
+# below changed; everything else, the fitted start included, is the configured truth.
+# Not the project's truth: runs with this file are labelled with the variant name and
+# used only to split the residual into parts (scripts/breakdown_analysis.py).
+# tests/test_breakdown.py checks that it differs from
+# config/truth_variants/drag_bstar.toml (that truth) in these fields only.
 #   zonal_degree = 36, atmosphere = "none"
 #
 # Truth propagator configuration (read by orbit_correction.truth_prop.load_truth_config).
@@ -44,6 +46,9 @@ zonal_order = 0
 [truth.drag]
 # "NRLMSISE-00" or "none" (none exists for tests that isolate gravity).
 atmosphere = "none"  # variant no_drag (truth: "NRLMSISE-00")
+# Area-to-mass rule: "bstar", A/m from B* alone, as when these runs were made
+# (config/truth.toml's rule is "bstar_density_ratio" since 2026-11-29).
+area_to_mass_rule = "bstar"
 cd = 2.2
 # Standard SGP4 B* relation, B* = (Cd * A/m) * rho0 / 2, so A/m = 2 B* / (Cd rho0).
 # rho0 = 2.461e-8 kg/m^3 (the SGP4 reference density, about the density at its

@@ -148,7 +148,9 @@ def main() -> None:
     args = ap.parse_args()
     degrees, reference = args.degrees, args.reference
 
-    cfg = dataclasses.replace(T.load_truth_config(), start_rule=T.EPOCH_START_RULE)
+    # an epoch-state start has no SGP4 samples to calibrate A/m from: the B* rule, named
+    cfg = dataclasses.replace(T.load_truth_config(), start_rule=T.EPOCH_START_RULE,
+                              area_to_mass_rule=T.BSTAR_AREA_TO_MASS_RULE)
     recs = load_records()
     reselected = select_samples(list(recs.values()))
     samples = sample_states(recs)

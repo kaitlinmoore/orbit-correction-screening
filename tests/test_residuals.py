@@ -585,7 +585,9 @@ def test_end_to_end_with_the_truth_propagator(elsets, sw, cfg, tmp_path):
     """
     from orbit_correction import truth_prop as T
 
-    tcfg = dataclasses.replace(T.load_truth_config(), start_rule=T.EPOCH_START_RULE)
+    # an epoch-state start has no SGP4 samples to calibrate A/m from: the B* rule, named
+    tcfg = dataclasses.replace(T.load_truth_config(), start_rule=T.EPOCH_START_RULE,
+                               area_to_mass_rule=T.BSTAR_AREA_TO_MASS_RULE)
     copy = T.write_space_weather_copy(
         FIXTURES / "sw_celestrak_2024_extract.txt",
         tmp_path / "sw_orekit_2024-02-01_2024-11-15.txt",

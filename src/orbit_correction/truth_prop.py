@@ -24,8 +24,8 @@ What is library behaviour and what is ours
   :func:`write_space_weather_copy` (never CelesTrak's file, never the bundle's
   CSSI file), and the guards that refuse a window outside the range that copy was
   checked for or inside the 41-day data-end margin; the re-entry status and the
-  initial-altitude guard; the JVM rules and the worker pool; the optional
-  calibrated area-to-mass rules (below).
+  initial-altitude guard; the JVM rules and the worker pool; the calibrated
+  area-to-mass rule (below).
 
 The JVM rules
 -------------
@@ -98,14 +98,21 @@ cross-check) name one of these rules explicitly.
 
 Area-to-mass rule
 -----------------
-``[truth.drag] area_to_mass_rule``, default ``"bstar"`` (the configured truth): A/m from
-B* through SGP4's reference density (:func:`area_to_mass_from_bstar`). Two calibrated
-rules exist for labelled truth variants only (exploratory, 2026-11-29); each scales
-that A/m by a factor computed in the worker from the fitted start's SGP4 samples
-(:class:`Sgp4FitSamples`, all at or before the epoch) and truth's own atmosphere, so
-truth's drag at the start matches the drag the element set implies
+``[truth.drag] area_to_mass_rule``. **Default since 2026-11-29:
+``"bstar_density_ratio"``** (chosen from the calibrated-drag measurement; see the
+changelog). It scales the A/m from B* (:func:`area_to_mass_from_bstar`) by a factor
+computed in the worker from the fitted start's SGP4 samples (:class:`Sgp4FitSamples`,
+all at or before the epoch) and truth's own atmosphere, so truth's drag over the last
+revolution before the epoch matches the drag the element set implies
 (:func:`calibrate_area_to_mass`). The fit and the forward run then fly the calibrated
-A/m. An explicit ``area_to_mass_m2_per_kg`` is used as given under any rule.
+A/m, and NRLMSISE-00 driven by the space-weather copy sets how drag changes from there.
+``"bstar"``, A/m from B* alone, was the rule until then and is kept for comparison
+(``config/truth_variants/drag_bstar.toml``); a config file that names no rule (every
+file written before 2026-11-29) loads as ``"bstar"``, so saved configs keep their
+meaning. ``"bstar_decay_match"`` is the second calibration measured, kept as a variant.
+A calibrated rule needs the fitted start; callers that start from one state with an
+epoch-state rule name ``"bstar"`` explicitly. An explicit ``area_to_mass_m2_per_kg`` is
+used as given under any rule.
 
 Reproducibility
 ---------------
@@ -150,11 +157,14 @@ EPOCH_START_RULE = "preserve_sgp4_mean_motion"
 START_RULES = (EPOCH_START_RULE, "sgp4_state_direct", FIT_START_RULE)
 #: Outcomes of a fitted start (:class:`StartFit`); only ``converged`` gives a trajectory.
 FIT_STATUSES = ("converged", "not_converged", "diverged")
-#: The configured area-to-mass rule: A/m from B* through SGP4's reference density.
+#: A/m from B* through SGP4's reference density: the rule until 2026-11-29, kept for
+#: comparison, and what a config file that names no rule means.
 BSTAR_AREA_TO_MASS_RULE = "bstar"
-#: Exploratory calibrations of the B*-derived A/m (truth variants only; see
-#: :func:`calibrate_area_to_mass` and "Calibrated drag" in docs/methodology.md).
-CALIBRATED_AREA_TO_MASS_RULES = ("bstar_density_ratio", "bstar_decay_match")
+#: The configured area-to-mass rule since 2026-11-29 (module docstring).
+DENSITY_RATIO_AREA_TO_MASS_RULE = "bstar_density_ratio"
+#: Calibrations of the B*-derived A/m (:func:`calibrate_area_to_mass` and "Calibrated
+#: truth drag" in docs/methodology.md); the decay match is a truth variant only.
+CALIBRATED_AREA_TO_MASS_RULES = (DENSITY_RATIO_AREA_TO_MASS_RULE, "bstar_decay_match")
 #: Rules accepted in ``[truth.drag] area_to_mass_rule``.
 AREA_TO_MASS_RULES = (BSTAR_AREA_TO_MASS_RULE, *CALIBRATED_AREA_TO_MASS_RULES)
 #: SGP4's Earth radius (WGS-72, km): the unit of B* and of SGP4's density model.
@@ -209,10 +219,11 @@ class TruthConfig:
     fit_max_iterations: int = 8
     fit_tolerance_m: float = 1.0e-3
     fit_tolerance_m_s: float = 1.0e-6
-    # Area-to-mass rule ([truth.drag] area_to_mass_rule). "bstar" is the configured
-    # truth; the calibrated rules exist for labelled truth variants (exploratory,
-    # 2026-11-29) and need the fitted start's SGP4 samples.
-    area_to_mass_rule: str = BSTAR_AREA_TO_MASS_RULE
+    # Area-to-mass rule ([truth.drag] area_to_mass_rule). The configured default
+    # (2026-11-29), so a config built here without naming a rule is the configured
+    # truth. It needs the fitted start's SGP4 samples: a config with an epoch-state
+    # start rule must name "bstar" (refused otherwise).
+    area_to_mass_rule: str = DENSITY_RATIO_AREA_TO_MASS_RULE
     # SGP4's density model, rho = rho0 ((q0 - s) / (r - s))^4 ([truth.drag.calibration]):
     # reference altitude q0 and the parameter s above SGP4's spherical Earth, km. s is
     # SGP4's value for perigees at or above 156 km; lower perigees get SGP4's own
@@ -302,11 +313,11 @@ def load_truth_config(path: str | Path = CONFIG_PATH) -> TruthConfig:
                      ("fit_tolerance_m", float), ("fit_tolerance_m_s", float)):
         if key in start:
             fit[key] = typ(start[key])
-    # The area-to-mass rule and its calibration settings are optional too: a file that
-    # names no rule (config/truth.toml) is the B* rule, the configured truth.
+    # The area-to-mass rule and its calibration settings are optional too. A file that
+    # names no rule is the B* rule: every file written before the rule existed
+    # (2026-11-29) meant that, and keeps meaning it. config/truth.toml names its rule.
     drag = t["drag"]
-    if "area_to_mass_rule" in drag:
-        fit["area_to_mass_rule"] = str(drag["area_to_mass_rule"])
+    fit["area_to_mass_rule"] = str(drag.get("area_to_mass_rule", BSTAR_AREA_TO_MASS_RULE))
     cal = drag.get("calibration", {})
     for key in ("sgp4_density_q0_km", "sgp4_density_s_km"):
         if key in cal:
@@ -371,7 +382,7 @@ def area_to_mass_from_bstar(bstar_per_er: float, cfg: TruthConfig) -> float:
     return 2.0 * bstar_per_er / (cfg.cd * cfg.bstar_reference_density_kg_per_m2_er)
 
 
-# -- Calibrated area-to-mass (exploratory truth variants) ------------------------------
+# -- Calibrated area-to-mass ---------------------------------------------------------
 #
 # Why: with A/m from B*, truth flies SGP4's ballistic coefficient through NRLMSISE-00,
 # but B* was fitted with SGP4's own density model, rho0 ((q0 - s) / (r - s))^4. Where
@@ -383,10 +394,10 @@ def area_to_mass_from_bstar(bstar_per_er: float, cfg: TruthConfig) -> float:
 #
 #   A/m = k * 2 B* / (Cd rho0)
 #
-# * "bstar_density_ratio" (variant A): k is the ratio of orbit-averaged drag power over
-#   the last revolution before the epoch, SGP4's density model (non-rotating, as SGP4's
-#   theory is) against NRLMSISE-00 with the co-rotating atmosphere, both along SGP4's
-#   states (:func:`density_ratio_factor`).
+# * "bstar_density_ratio" (variant A; the configured rule since 2026-11-29): k is the
+#   ratio of orbit-averaged drag power over the last revolution before the epoch,
+#   SGP4's density model (non-rotating, as SGP4's theory is) against NRLMSISE-00 with
+#   the co-rotating atmosphere, both along SGP4's states (:func:`density_ratio_factor`).
 # * "bstar_decay_match" (variant B): k is SGP4's mean semimajor-axis decay over a span
 #   before the epoch (from SGP4's own mean elements) over truth's drag-induced decay of
 #   the semimajor axis along the same SGP4 states at the B* A/m (Gauss's equation;
@@ -1065,7 +1076,7 @@ def calibrate_area_to_mass(
     atm = ctx.atmosphere(space_weather)
     a2m_ref = area_to_mass_from_bstar(float(bstar_per_er), cfg)
     t0 = float(initial.t_tt_s[0])
-    if cfg.area_to_mass_rule == "bstar_density_ratio":
+    if cfg.area_to_mass_rule == DENSITY_RATIO_AREA_TO_MASS_RULE:
         a_epoch_m = float(samples.sgp4_mean_sma_km[-1]) * 1000.0
         span = 2.0 * math.pi * math.sqrt(a_epoch_m**3 / (cfg.sgp4_mu_km3_s2 * 1.0e9))
     else:
@@ -1089,7 +1100,7 @@ def calibrate_area_to_mass(
         rho[j] = float(atm.getDensity(date, pos, ctx.gcrf))
         w = atm.getVelocity(date, pos, ctx.gcrf)
         vatm[j] = (w.getX(), w.getY(), w.getZ())
-    if cfg.area_to_mass_rule == "bstar_density_ratio":
+    if cfg.area_to_mass_rule == DENSITY_RATIO_AREA_TO_MASS_RULE:
         k, s_side, t_side, plain = density_ratio_factor(
             t, r, v, rho, vatm, samples.sgp4_perigee_alt_km, cfg)
     else:
@@ -1942,6 +1953,7 @@ __all__ = [
     "AreaToMassCalibration",
     "BSTAR_AREA_TO_MASS_RULE",
     "CALIBRATED_AREA_TO_MASS_RULES",
+    "DENSITY_RATIO_AREA_TO_MASS_RULE",
     "CONFIG_PATH",
     "SGP4_EARTH_RADIUS_KM",
     "Sgp4FitSamples",

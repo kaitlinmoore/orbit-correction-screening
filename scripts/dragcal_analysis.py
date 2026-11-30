@@ -12,13 +12,15 @@
 
 Inputs: the breakdown's stratified train-role sample and its drag-free variant runs
 (``scripts/breakdown_analysis.py``; drag-free truths don't depend on the A/m rule, so
-they are reused), the first batch's rows for the current truth, and the runs of
+they are reused), the first batch's rows for the "current" truth (A/m from B*, the
+rule ``config/truth.toml`` had until 2026-11-29; it now has rule A), and the runs of
 ``generate_residuals.py`` on the same sample in ``--runs``:
 
 =========================  =======================================================
 run id                     truth config
 =========================  =======================================================
-``baseline_rerun``         ``config/truth.toml`` (current truth, rerun for timing)
+``baseline_rerun``         ``config/truth.toml`` as it was (B* rule; to reproduce now:
+                           ``config/truth_variants/drag_bstar.toml``), for timing
 ``drag_density_ratio``     ``config/truth_variants/drag_density_ratio.toml`` (A)
 ``drag_decay_match``       ``config/truth_variants/drag_decay_match.toml`` (B)
 =========================  =======================================================

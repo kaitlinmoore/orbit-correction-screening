@@ -71,8 +71,13 @@ def gcfg():
 
 
 def test_generation_config_is_approved_and_has_the_decided_stages(gcfg):
-    assert gcfg.status == "approved 2026-11-25; dev_time_share approved 2026-11-28"
+    assert gcfg.status == ("approved 2026-11-25; dev_time_share approved 2026-11-28; "
+                           "area-to-mass flags added 2026-11-29")
     assert gcfg.fit_rms_flag_m == 1000.0
+    # 2026-11-29: flags above 1 m^2/kg for any object, 0.1 for payloads and
+    # rocket bodies
+    assert gcfg.area_flags == G.AreaToMassFlags(1.0, 0.1, ("PAY", "R/B"))
+    assert G.AreaToMassFlags() == gcfg.area_flags  # the defaults are the configured values
     assert gcfg.stage_windows == {"pilot": 5000, "first_batch": 50000, "ceiling": 300000}
     assert gcfg.roles == ("train", "dev", "dev_time")
     assert gcfg.dev_time_share == 0.10
@@ -663,6 +668,54 @@ def test_large_fit_misfit_is_a_flag_not_a_drop():
     assert G._flags(truth(None), 1000.0) == []
 
 
+def test_large_area_to_mass_is_a_flag_not_a_drop():
+    from types import SimpleNamespace as NS
+
+    flags = G.AreaToMassFlags(1.0, 0.1, ("PAY", "R/B"))
+
+    def truth(a2m):
+        return NS(start_fit=None, area_to_mass_m2_per_kg=a2m)
+
+    any_, intact = "area_to_mass_above_threshold", "intact_area_to_mass_above_threshold"
+    assert G._flags(truth(0.1), 1000.0, flags, "PAY") == []  # thresholds are exclusive
+    assert G._flags(truth(0.2), 1000.0, flags, "PAY") == [intact]
+    assert G._flags(truth(0.2), 1000.0, flags, "R/B") == [intact]
+    assert G._flags(truth(0.2), 1000.0, flags, "DEB") == []
+    assert G._flags(truth(1.5), 1000.0, flags, "DEB") == [any_]
+    assert G._flags(truth(1.5), 1000.0, flags, "PAY") == [any_, intact]
+    # no truth, no drag (A/m None), or no thresholds: no area-to-mass flag
+    assert G._flags(None, 1000.0, flags, "PAY") == []
+    assert G._flags(truth(None), 1000.0, flags, "PAY") == []
+    assert G._flags(truth(5.0), 1000.0) == []
+    assert set(G.LOG_FLAGS) == {"fit_rms_above_threshold", any_, intact}
+    with pytest.raises(ValueError, match="positive"):
+        G.AreaToMassFlags(intact_area_to_mass_flag_m2_per_kg=0.0)
+
+
+def test_area_to_mass_log_fields():
+    from types import SimpleNamespace as NS
+
+    from orbit_correction import truth_prop as T
+
+    tcfg = T.load_truth_config()
+    cal = T.AreaToMassCalibration(
+        rule=tcfg.area_to_mass_rule, area_to_mass_bstar_m2_per_kg=0.001,
+        area_to_mass_m2_per_kg=0.03, factor=30.0, span_s=5800.0, n_samples=97,
+        sgp4_side=3.0, truth_side=0.1, density_ratio=28.0, wall_s=0.04)
+    out = G._area_to_mass_fields(NS(area_to_mass_m2_per_kg=0.03, area_to_mass_calibration=cal),
+                                 tcfg)
+    assert out == {"area_to_mass_rule": "bstar_density_ratio", "area_to_mass_m2_per_kg": 0.03,
+                   "area_to_mass_factor": 30.0,
+                   "area_to_mass_calibration": dataclasses.asdict(cal)}
+    json.dumps(out)  # a log record is JSON
+    bstar = dataclasses.replace(tcfg, area_to_mass_rule=T.BSTAR_AREA_TO_MASS_RULE)
+    out = G._area_to_mass_fields(NS(area_to_mass_m2_per_kg=0.001,
+                                    area_to_mass_calibration=None), bstar)
+    assert out == {"area_to_mass_rule": "bstar", "area_to_mass_m2_per_kg": 0.001,
+                   "area_to_mass_factor": None, "area_to_mass_calibration": None}
+    assert G._area_to_mass_fields(None, tcfg)["area_to_mass_m2_per_kg"] is None
+
+
 def test_start_below_the_floor_gets_its_own_status(elsets, sw, rcfg):
     # ISS elements at 16.6 rev/day: about 111 km, below the 120 km floor at the epoch
     el = _one(elsets, 25544, mean_motion_rev_per_day=16.6)
@@ -688,6 +741,7 @@ def _windows(elsets, gcfg):
     t = t.append_column("split", pa.array(["train", "dev"] * 4))
     t = t.append_column("window_index", pa.array(np.arange(8), type=pa.int64()))
     t = t.append_column("start_round", pa.array([1] * 8, type=pa.int64()))
+    t = t.append_column("object_type", pa.array(["PAY", "R/B", "DEB", "PAY"] * 2))
     return t
 
 
@@ -796,6 +850,17 @@ def test_run_writes_chunks_log_and_manifest(tmp_path, elsets, sw, rcfg, gcfg):
     assert man["plan"]["start_rule"] == "fit_to_sgp4_before_epoch"
     assert man["plan"]["rtn_conversion"] == G.RTN_CONVERSION
     assert man["plan"]["fit_rms_flag_m"] == 1000.0 and man["flags"] == {}
+    # the area-to-mass rule and flag thresholds are pinned in the plan; the log carries
+    # the object type, the rule and the A/m (None here: the stand-in truth sets none)
+    assert man["plan"]["area_to_mass_rule"] == "bstar_density_ratio"
+    assert man["plan"]["area_to_mass_flags"] == {
+        "area_to_mass_flag_m2_per_kg": 1.0, "intact_area_to_mass_flag_m2_per_kg": 0.1,
+        "intact_object_types": ["PAY", "R/B"]}
+    assert man["flags_by_object_type_band"] == {}
+    assert [r["object_type"] for r in log] == ["PAY", "R/B", "DEB", "PAY"] * 2
+    assert all(r["area_to_mass_rule"] == "bstar_density_ratio"
+               and r["area_to_mass_m2_per_kg"] is None and r["area_to_mass_factor"] is None
+               and r["area_to_mass_calibration"] is None for r in log)
     # the unwrapped angle's extent is logged for kept windows, None for dropped ones
     for r in log:
         if r["status"] == "ok":
@@ -1186,6 +1251,7 @@ def _labeled_windows(elsets):
     t, _, _ = G.label_pool(t, splits.load_split_config(SPLITS_TOML), LAST_OBS, HISTORY_END)
     assert set(t.column("split").to_pylist()) == {"train"}
     t = t.append_column("window_index", pa.array(np.arange(t.num_rows), type=pa.int64()))
+    t = t.append_column("object_type", pa.array(["PAY", "DEB", "R/B"] * 5))
     return t.append_column("start_round", pa.array([1] * t.num_rows, type=pa.int64()))
 
 
@@ -1343,9 +1409,60 @@ def test_epoch_state_rule_passes_no_fit_samples(tmp_path, elsets, sw, rcfg, gcfg
             out.append(_truth_with(sg, np.zeros((dt.size, 3))))
         return out
 
-    old_rule = dataclasses.replace(tcfg, start_rule="preserve_sgp4_mean_motion")
+    # an epoch-state rule has no SGP4 samples to calibrate from: it names the B* rule
+    old_rule = dataclasses.replace(tcfg, start_rule="preserve_sgp4_mean_motion",
+                                   area_to_mass_rule="bstar")
     _, _, _, man = _run(tmp_path, elsets, sw, rcfg, gcfg, runner=runner, truth_cfg=old_rule)
     assert seen and all(f is None for f in seen) and man["status"] == {"ok": 8}
+
+
+def test_run_flags_large_area_to_mass_and_counts_the_flags(tmp_path, elsets, sw, rcfg, gcfg):
+    """A/m from the truth result reaches the log and the flags; the manifest counts them."""
+    from orbit_correction import truth_prop as T
+
+    w = _windows(elsets, gcfg)  # object types PAY, R/B, DEB, PAY, ...
+    dt = R.horizon_grid(rcfg)
+    dt = dt[dt <= DAY]
+    a2m = [0.05, 0.2, 0.5, 1.5, 0.01, 0.01, 0.01, 0.01]  # by window index
+    fake = FakeTruth(w, dt)
+    index = {(r["norad_id"], r["epoch_tt_s"]): r["window_index"] for r in w.to_pylist()}
+    tcfg = T.load_truth_config()
+
+    def runner(jobs):
+        out = []
+        for j, res in zip(jobs, fake(jobs), strict=True):
+            i = index[(j.initial.norad_id, float(j.initial.t_tt_s[0]))]
+            cal = T.AreaToMassCalibration(
+                rule=tcfg.area_to_mass_rule, area_to_mass_bstar_m2_per_kg=a2m[i] / 10.0,
+                area_to_mass_m2_per_kg=a2m[i], factor=10.0, span_s=5400.0, n_samples=91,
+                sgp4_side=1.0, truth_side=0.1, density_ratio=9.0, wall_s=0.0)
+            out.append(dataclasses.replace(res, area_to_mass_m2_per_kg=a2m[i],
+                                           area_to_mass_calibration=cal))
+        return out
+
+    _, _, _, man = _run(tmp_path, elsets, sw, rcfg, gcfg, runner=runner, windows=w)
+    log = {r["window_index"]: r for r in G.read_logs(tmp_path / "run")}
+    assert log[0]["flags"] == []                                       # PAY 0.05
+    assert log[1]["flags"] == ["intact_area_to_mass_above_threshold"]  # R/B 0.2
+    assert log[2]["flags"] == []                                       # DEB 0.5
+    assert log[3]["flags"] == ["area_to_mass_above_threshold",         # PAY 1.5
+                               "intact_area_to_mass_above_threshold"]
+    assert man["status"] == {"ok": 8}  # flags never drop a window
+    assert man["flags"] == {"area_to_mass_above_threshold": 1,
+                            "intact_area_to_mass_above_threshold": 2}
+    assert set(man["flags_by_object_type_band"]) == {
+        f"area_to_mass_above_threshold|PAY|{log[3]['altitude_band']}",
+        f"intact_area_to_mass_above_threshold|R/B|{log[1]['altitude_band']}",
+        f"intact_area_to_mass_above_threshold|PAY|{log[3]['altitude_band']}"}
+    assert log[3]["area_to_mass_m2_per_kg"] == 1.5 and log[3]["area_to_mass_factor"] == 10.0
+    assert log[3]["area_to_mass_calibration"]["area_to_mass_bstar_m2_per_kg"] == 0.15
+
+
+def test_run_refuses_windows_without_object_type(tmp_path, elsets, sw, rcfg, gcfg):
+    w = _windows(elsets, gcfg).drop_columns(["object_type"])
+    with pytest.raises(ValueError, match="object_type"):
+        _run(tmp_path, elsets, sw, rcfg, gcfg, windows=w)
+    assert not (tmp_path / "run").exists()
 
 
 class CrashingRunner(FakeTruth):
@@ -1419,7 +1536,9 @@ def test_window_past_the_single_state_limit_is_kept_unwrapped(elsets, sw, rcfg, 
     grid = R.horizon_grid(rcfg)
     sg = C.propagate_sgp4_from_epoch(el, grid)[0]
     start = C.sgp4_epoch_states(el)[0].trajectory
-    tcfg = T.load_truth_config()
+    # the B* rule, named: under the calibrated rule this high-drag case (B* 0.01 at
+    # 300 km) re-enters within the day, and the test is about the along-track angle
+    tcfg = dataclasses.replace(T.load_truth_config(), area_to_mass_rule="bstar")
     fit = T.fit_samples_from_elsets(el, tcfg)[0].trajectory
     tr = T.propagate_truth(start, 0.01, el["epoch_tt_s"][0].as_py() + grid, tcfg, sw_copy,
                            fit_samples=fit)

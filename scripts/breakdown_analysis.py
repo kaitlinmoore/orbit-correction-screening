@@ -24,6 +24,11 @@ baseline (first batch rows)     with B*         zonals 36 + drag        SGP4 wit
 ``low_order_no_drag_sgp4_bstar0`` B* = 0        zonals J2-J4            SGP4, B* = 0
 ==============================  ==============  ======================  =============
 
+Every truth here has A/m from B* (the area-to-mass rule ``"bstar"``, truth until
+2026-11-29): the first batch was generated with it, the variant files name it, and
+``baseline_check`` reproduces with ``--truth-config config/truth_variants/drag_bstar.toml``
+(``config/truth.toml`` now calibrates A/m; see ``scripts/dragcal_analysis.py``).
+
 Every residual is SGP4 minus truth in curvilinear RTN, in the frame of the SGP4 state
 the run used (``residuals.rtn_from_window``). Write rho(P) for the residual of a point
 P against SGP4 *with* B* (S): rho(P) = c(S) - c(P) in S's curvilinear coordinates.

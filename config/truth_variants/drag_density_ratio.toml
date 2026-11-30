@@ -6,13 +6,14 @@
 # with the co-rotating atmosphere, both along SGP4's states and with the run's space
 # weather (truth_prop.density_ratio_factor). Only SGP4 states at or before the epoch
 # are used.
-# A copy of config/truth.toml with only the values below changed (plus the
-# [truth.drag.calibration] table, which config/truth.toml doesn't have); everything
-# else, the fitted start included, is the configured truth. Not the project's truth:
-# runs with this file are labelled with the variant name and used only to measure
-# what calibrated drag does to the residual (scripts/dragcal_analysis.py).
-# tests/test_breakdown.py checks that it differs from config/truth.toml in these
-# fields only.
+# Made as a copy of config/truth.toml when its rule was "bstar" (A/m from B* alone),
+# with only the values below changed (plus the [truth.drag.calibration] table);
+# everything else, the fitted start included, is the configured truth. Runs with this
+# file are labelled with the variant name and measured what calibrated drag does to the
+# residual (scripts/dragcal_analysis.py). On 2026-11-29 config/truth.toml adopted this
+# rule, so this file now parses to the configured truth (tests/test_breakdown.py
+# checks that, and that it differs from config/truth_variants/drag_bstar.toml in these
+# fields only); it is kept as the file those runs used.
 #   area_to_mass_rule = "bstar_density_ratio"
 #
 # Truth propagator configuration (read by orbit_correction.truth_prop.load_truth_config).
@@ -52,8 +53,9 @@ zonal_order = 0
 [truth.drag]
 # "NRLMSISE-00" or "none" (none exists for tests that isolate gravity).
 atmosphere = "NRLMSISE-00"
-# Area-to-mass rule (not in config/truth.toml, whose rule is "bstar": A/m from B*).
-area_to_mass_rule = "bstar_density_ratio"  # variant drag_density_ratio (truth: "bstar")
+# Area-to-mass rule (config/truth.toml's rule since 2026-11-29; "bstar" when this
+# variant was made).
+area_to_mass_rule = "bstar_density_ratio"  # variant drag_density_ratio
 cd = 2.2
 # Standard SGP4 B* relation, B* = (Cd * A/m) * rho0 / 2, so A/m = 2 B* / (Cd rho0).
 # rho0 = 2.461e-8 kg/m^3 (the SGP4 reference density, about the density at its

@@ -479,6 +479,30 @@ RUN_LABELS = ("train", "dev", "dev_time")
 
 
 @dataclass(frozen=True)
+class AreaToMassFlags:
+    """Thresholds of the area-to-mass log flags (``[generation.flags]``; information only).
+
+    A window's truth A/m (``TruthResult.area_to_mass_m2_per_kg``: the calibrated value
+    under a calibrated rule) above ``area_to_mass_flag_m2_per_kg`` gets the flag
+    ``area_to_mass_above_threshold``, whatever the object; above
+    ``intact_area_to_mass_flag_m2_per_kg`` for an object whose SATCAT type is in
+    ``intact_object_types``, the flag ``intact_area_to_mass_above_threshold``. Neither
+    caps the A/m nor drops the window (2026-11-29). The defaults are the
+    configured values.
+    """
+
+    area_to_mass_flag_m2_per_kg: float = 1.0
+    intact_area_to_mass_flag_m2_per_kg: float = 0.1
+    intact_object_types: tuple[str, ...] = ("PAY", "R/B")
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "intact_object_types", tuple(self.intact_object_types))
+        for name in ("area_to_mass_flag_m2_per_kg", "intact_area_to_mass_flag_m2_per_kg"):
+            if not getattr(self, name) > 0:
+                raise ValueError(f"{name} must be positive")
+
+
+@dataclass(frozen=True)
 class GenerationConfig:
     """Sampling, staging and run settings from ``config/generation.toml`` (documented there).
 
@@ -498,6 +522,7 @@ class GenerationConfig:
         eccentricity_edges: reporting bins of the element set's eccentricity.
         fit_rms_flag_m: a window whose fitted start's RMS misfit is above this gets
             the log flag ``fit_rms_above_threshold`` (a flag, not a drop).
+        area_flags: the area-to-mass flag thresholds (:class:`AreaToMassFlags`).
     """
 
     status: str
@@ -512,6 +537,7 @@ class GenerationConfig:
     eccentricity_edges: tuple[float, ...]
     fit_rms_flag_m: float = 1000.0
     dev_time_share: float = 0.0
+    area_flags: AreaToMassFlags = field(default_factory=AreaToMassFlags)
 
     def __post_init__(self) -> None:
         bad = set(self.roles) - set(RUN_LABELS)
@@ -554,6 +580,10 @@ def load_generation_config(path: str | Path = CONFIG_PATH) -> GenerationConfig:
         eccentricity_edges=tuple(float(x) for x in c["eccentricity_edges"]),
         fit_rms_flag_m=float(flags.get("fit_rms_flag_m", 1000.0)),
         dev_time_share=float(s.get("dev_time_share", 0.0)),
+        area_flags=AreaToMassFlags(**{
+            k: (tuple(flags[k]) if k == "intact_object_types" else float(flags[k]))
+            for k in ("area_to_mass_flag_m2_per_kg", "intact_area_to_mass_flag_m2_per_kg",
+                      "intact_object_types") if k in flags}),
     )
 
 
@@ -1332,7 +1362,7 @@ class TruthWorkerPool:
 
 #: Window-table columns carried into the generation log.
 _LOG_ELSET_COLUMNS = ("window_index", "norad_id", "epoch_utc", "epoch_tt_s", "split",
-                      "start_round")
+                      "start_round", "object_type")
 
 
 @dataclass(frozen=True)
@@ -1348,6 +1378,7 @@ class RunSettings:
         include_observed: fill the ``obs_*`` columns.
         fit_rms_flag_m: fitted-start RMS misfit above which a window's log record
             carries the flag ``fit_rms_above_threshold`` (not a drop).
+        area_flags: the area-to-mass flag thresholds (:class:`AreaToMassFlags`).
     """
 
     run_id: str
@@ -1356,6 +1387,7 @@ class RunSettings:
     n_workers: int
     include_observed: bool = False
     fit_rms_flag_m: float = 1000.0
+    area_flags: AreaToMassFlags = field(default_factory=AreaToMassFlags)
 
 
 def chunk_bounds(n_windows: int, chunk_windows: int) -> list[tuple[int, int]]:
@@ -1544,7 +1576,9 @@ def run_chunk(windows, k: int, out_dir: Path, settings: RunSettings, dt_s, resid
             **_fit_fields(truth),
             **_fit_sample_fields(fits[i], float(row["epoch_tt_s"])),
             **_du_fields(res.table, sgp4[i]),
-            flags=_flags(truth, settings.fit_rms_flag_m),
+            **_area_to_mass_fields(truth, truth_cfg),
+            flags=_flags(truth, settings.fit_rms_flag_m, settings.area_flags,
+                         row["object_type"]),
             rows_s=time.perf_counter() - tw,
             n_rows=res.n_rows, chunk=k, chunk_file=parquet.name,
         )
@@ -1632,12 +1666,46 @@ def _du_fields(table, sgp4) -> dict:
     return {"du_max_abs_rad": float(np.abs(du).max()), "du_max_step_rad": step}
 
 
-def _flags(truth, fit_rms_flag_m: float) -> list[str]:
-    """Flags of a window's log record (information, never a drop)."""
+def _area_to_mass_fields(truth, truth_cfg) -> dict:
+    """The A/m truth flew and, under a calibrated rule, its calibration, for the log.
+
+    ``area_to_mass_rule`` is the run's rule; ``area_to_mass_m2_per_kg`` the A/m truth
+    used (the calibrated value under a calibrated rule; None without truth, without
+    drag, or when the job failed before it was set); ``area_to_mass_factor`` the
+    calibration factor k (None under the B* rule) and ``area_to_mass_calibration`` the
+    whole :class:`~orbit_correction.truth_prop.AreaToMassCalibration` record as a dict.
+    """
+    import dataclasses
+
+    cal = None if truth is None else getattr(truth, "area_to_mass_calibration", None)
+    a2m = None if truth is None else getattr(truth, "area_to_mass_m2_per_kg", None)
+    return {
+        "area_to_mass_rule": truth_cfg.area_to_mass_rule,
+        "area_to_mass_m2_per_kg": None if a2m is None else float(a2m),
+        "area_to_mass_factor": None if cal is None else float(cal.factor),
+        "area_to_mass_calibration": None if cal is None else dataclasses.asdict(cal),
+    }
+
+
+#: Flags a log record can carry (information, never a drop).
+LOG_FLAGS = ("fit_rms_above_threshold", "area_to_mass_above_threshold",
+             "intact_area_to_mass_above_threshold")
+
+
+def _flags(truth, fit_rms_flag_m: float, area_flags: AreaToMassFlags | None = None,
+           object_type: str | None = None) -> list[str]:
+    """Flags of a window's log record (information, never a drop; see :data:`LOG_FLAGS`)."""
     fit = None if truth is None else getattr(truth, "start_fit", None)
     out = []
     if fit is not None and fit.rms_m is not None and fit.rms_m > fit_rms_flag_m:
         out.append("fit_rms_above_threshold")
+    a2m = None if truth is None else getattr(truth, "area_to_mass_m2_per_kg", None)
+    if area_flags is not None and a2m is not None:
+        if a2m > area_flags.area_to_mass_flag_m2_per_kg:
+            out.append("area_to_mass_above_threshold")
+        if (object_type in area_flags.intact_object_types
+                and a2m > area_flags.intact_area_to_mass_flag_m2_per_kg):
+            out.append("intact_area_to_mass_above_threshold")
     return out
 
 
@@ -1926,6 +1994,10 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
     if not labels <= set(RUN_LABELS):
         raise ValueError(f"windows carry split labels {sorted(labels - set(RUN_LABELS))}; "
                          f"a run takes only {RUN_LABELS}")
+    if "object_type" not in windows.column_names:
+        # the log carries it, and the intact-object area-to-mass flag reads it
+        raise ValueError("windows need the SATCAT object_type column (sampled windows "
+                         "carry it)")
     # refused before anything is written if the code can't be pinned
     code = code_provenance()
     out = Path(out_dir)
@@ -1942,9 +2014,11 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
         "residual_settings_sha256": _json_sha256(dataclasses.asdict(residual_cfg)),
         "truth_settings_sha256": hashlib.sha256(truth_json.encode()).hexdigest(),
         "start_rule": truth_cfg.start_rule, "msis_ap_switch": truth_cfg.msis_ap_switch,
+        "area_to_mass_rule": truth_cfg.area_to_mass_rule,
         # the targets' along-track angle: unwrapped along each window (2026-11-25)
         "rtn_conversion": RTN_CONVERSION,
         "fit_rms_flag_m": settings.fit_rms_flag_m,
+        "area_to_mass_flags": json.loads(json.dumps(dataclasses.asdict(settings.area_flags))),
         "code": code,
         # pinned 2026-11-28: the installed software, and the space-weather values the
         # rows' as-of fields read (also when the library is called directly)
@@ -2043,7 +2117,13 @@ def run_generation(windows, out_dir: str | Path, settings: RunSettings, *, dt_s,
         "worker_pool_crashes": len(crashes),
         "worker_pool_crash_records": crashes,
         "fit_status": dict(sorted(Counter(str(r.get("fit_status")) for r in records).items())),
+        # windows per flag (flags are information, never drops; see LOG_FLAGS), and by
+        # flag, SATCAT object type and altitude band
         "flags": dict(sorted(Counter(f for r in records for f in r.get("flags", [])).items())),
+        "flags_by_object_type_band": {
+            f"{k[0]}|{k[1]}|{k[2]}": v for k, v in sorted(Counter(
+                (f, str(r.get("object_type")), str(r.get("altitude_band")))
+                for r in records for f in r.get("flags", [])).items())},
         **(manifest_extra or {}),
     }
     _atomic_write_text(out / "run_manifest.json", json.dumps(manifest, indent=1) + "\n")
