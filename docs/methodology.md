@@ -195,7 +195,8 @@ configuration in `config/truth.toml`). The settings below define it; they were d
   NRLMSISE-00 atmosphere and drag force, Earth orientation (IERS 2010, bundle EOP), the Sun
   (DE-440), the ephemeris output and the altitude event.
 - **Project code:** the configuration and its checks; the B* to area-to-mass relation
-  (A/m = 2 B* / (Cd rho0), Cd 2.2, rho0 = 0.15696615 kg/(m^2 ER)); the start rule; the
+  (A/m = 2 B* / (Cd rho0), Cd 2.2, rho0 = 0.15696615 kg/(m^2 ER)) and its calibration at the
+  epoch (below); the start rule; the
   GCRF/TT/km boundary; reading space weather only from the copy `truth_prop.write_space_weather_copy`
   writes, and refusing windows outside the range that copy was checked for or inside the
   data-end margin; the re-entry status and initial-altitude guard; the JVM rules and the
@@ -315,13 +316,49 @@ configuration in `config/truth.toml`). The settings below define it; they were d
   propagate, a window ending inside the margin, whatever the labels say. Each copy records
   the dates it was checked for; a window outside them is refused, because outside them the
   copy holds forecasts or zero placeholders.
+- **Area-to-mass (since 2026-11-29): calibrated at the epoch** (`[truth.drag]
+  area_to_mass_rule = "bstar_density_ratio"`). The A/m from B* is scaled by k, the ratio of
+  orbit-averaged drag power over the last revolution before the epoch under SGP4's density
+  model (no atmospheric rotation) and under NRLMSISE-00 with the co-rotating atmosphere,
+  both along SGP4's states with the run's space weather:
+  A/m = k * 2 B* / (Cd rho0) (formula and derivation under "Calibrated truth drag" below).
+  Only SGP4 states at or before the epoch enter; the fitted start and the forward run fly
+  the calibrated A/m, and from there NRLMSISE-00 driven by the space-weather copy sets how
+  drag changes. Reason: with A/m from B* alone, truth reproduced 40-90 times less drag than
+  SGP4 above 600 km (the breakdown below), so the target was mostly SGP4's own B* term and
+  SGP4 with B* = 0 beat SGP4 in most windows; calibrated, truth's drag displacement is
+  0.96-1.02 of SGP4's in every band and what is left tracks the change in space weather
+  during the window. The density ratio was chosen over the decay match (the same target,
+  k_A / k_B 0.99-1.01 median) as simpler and slightly closer at 1 day.
+  - *Kept for comparison:* the B* rule, `config/truth_variants/drag_bstar.toml`, the truth of
+    every run before 2026-11-29 (the first batch `first_batch_v5`, the pilots, the
+    breakdown); and the decay match, `drag_decay_match.toml`. A config file that names no
+    rule loads as the B* rule, so saved configs keep their meaning. The calibration needs
+    the fitted start; the settings scripts and physics tests that start from one state
+    name the B* rule.
+  - *Recorded per window* in the generation log: the rule, the A/m truth flew
+    (`area_to_mass_m2_per_kg`), the factor (`area_to_mass_factor`) and the whole
+    calibration record (`area_to_mass_calibration`: the B*-derived A/m, k, span, samples,
+    both power integrals, the plain density ratio), plus the SATCAT object type.
+  - *Flags, not caps or drops* (`config/generation.toml [generation.flags]`): A/m above
+    1 m^2/kg for any object (`area_to_mass_above_threshold`), and above 0.1 m^2/kg for
+    payloads and rocket bodies (`intact_area_to_mass_above_threshold`). The run manifest
+    counts them, overall and by flag, object type and altitude band. Results are reported
+    with and without flagged windows. In the breakdown's sample 16 of 600 windows were
+    above 1 m^2/kg (all debris, 11 at 1,200-2,000 km) and 4 payloads above 0.1 m^2/kg. The
+    B* filter (0 < B* <= 0.01) stays an SGP4-side filter; under calibration it no longer
+    bounds A/m (up to 4.2 m^2/kg in the sample, against 0.058 under the B* rule).
 - **Drag in the residual.** For an object whose A/m comes from B*, Cd has no effect: the
   drag acceleration depends on Cd A/m = 2 B* / rho0 whatever Cd is (Cd matters only when A/m
-  is given directly). Truth drag is then SGP4's own ballistic coefficient flown through
+  is given directly); under the calibration, likewise, as k multiplies the same product.
+  Under the B* rule truth drag is SGP4's own ballistic coefficient flown through
   NRLMSISE-00, so the drag part of the residual is largely the ratio of NRLMSISE-00 density
   to the density SGP4's theory assumes. That ratio depends on altitude and solar activity: it
-  runs from about 1.6 (300 km, November 2024) to 0.01 (650 km and above, 2019). The model
-  learns this function of altitude and F10.7 as much as anything about real drag.
+  runs from about 1.6 (300 km, November 2024) to 0.01 (650 km and above, 2019), and a model
+  would learn this function of altitude and F10.7 as much as anything about real drag. The
+  calibration removes that ratio at the epoch; the drag part left is how NRLMSISE-00's
+  response to altitude and space weather over the window departs from SGP4's static power
+  law (a model-world difference, not one from real decay).
 - **Re-entry:** a window in which the geodetic altitude falls below 120 km returns status
   `reentry` with the truth trajectory up to the crossing, so close approaches before
   re-entry stay usable. A start below 120 km returns `reentry` at once, without propagating.
@@ -719,8 +756,10 @@ difference from NRLMSISE-00 with A/m from B*, not from real decay.
 
 ## Calibrated truth drag (exploratory)
 
-Exploratory, 2026-11-29, train-role windows only. Not the project's truth: `config/truth.toml`
-is unchanged and its area-to-mass rule is still A/m from B*. Code: the optional rules in
+Exploratory, 2026-11-29, train-role windows only. The measurement behind the area-to-mass
+rule (see Truth propagation): when it ran, `config/truth.toml`'s rule was A/m from B*
+("current" below, now `config/truth_variants/drag_bstar.toml`); on 2026-11-29 the truth
+adopted rule A. The first batch has not been regenerated under it. Code: the rules in
 `truth_prop` (`[truth.drag] area_to_mass_rule`, `calibrate_area_to_mass`), the variants
 `config/truth_variants/drag_density_ratio.toml` and `drag_decay_match.toml`,
 `scripts/dragcal_area_to_mass.py` and `scripts/dragcal_analysis.py`; outputs in
@@ -764,8 +803,9 @@ What is library behaviour: Orekit's NRLMSISE-00 density and atmosphere velocity;
 `sgp4` library's mean elements. What is the project's: both formulas, the sampling, and
 evaluating truth's drag along SGP4's states rather than along a truth trajectory (they sit
 within about a kilometre of each other over the span, far inside a density scale height).
-The generation log does not record the A/m a run used; `dragcal_area_to_mass.py` recomputes
-it with the same function (equal to 5e-14 against the runs' own space-weather copies).
+The generation log of these runs does not record the A/m they used (it does from
+2026-11-29); `dragcal_area_to_mass.py` recomputes it with the same function (equal to 5e-14
+against the runs' own space-weather copies).
 
 **Checks** (`tests/test_truth_prop.py`, `tests/test_dragcal.py`): closed-form cases for both
 factors (a known density ratio; the co-rotating equatorial case; circular decay at constant
@@ -1077,6 +1117,12 @@ metrics are this project's code, written with AI assistance and checked by the t
 
 ## Limitations
 
+- **Calibrated drag is model-world.** Truth's A/m is set at the epoch from B* through SGP4's
+  density model, so truth inherits B*'s errors, multiplied by k (up to about 135 at high
+  altitude, where tracking barely constrains drag); a few calibrated A/m values are
+  implausible for the object (flagged, see Truth propagation). After the epoch truth
+  follows NRLMSISE-00, so the drag part of the target measures NRLMSISE-00 against SGP4's
+  power law over the window, not real decay.
 - **Hindsight selection.** The non-maneuvering set is defined with hindsight over the whole
   2015-2025 history, the test period included, and payloads by their SATCAT status of
   2026-11-23. An operator could apply the history rules only up to the screening date. In
