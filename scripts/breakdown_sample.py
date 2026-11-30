@@ -31,6 +31,14 @@ runs on them with ``--limit``); and ``windows_manifest.json`` in the layout
 ``generate_residuals.py`` checks: the windows file's hash, the pool manifest's path
 and hash (the same pool as the source sample), the seed, the allocation per cell and
 the coverage. Labels and counts only: no residual is read here.
+
+``--bstar0-from <sample dir> --out <dir>`` instead reads a sample this script wrote
+(left untouched) and writes the same windows with B* set to 0 (every other column
+unchanged) and their own manifest into ``--out``. Run through
+``generate_residuals.py`` with a no-drag truth variant, they give the gravity-only
+comparison on both sides: SGP4 without its drag term, and a truth start fitted to that
+drag-free SGP4. They are analysis inputs only, never training data: their ``B*``
+column is not the element set's.
 """
 
 from __future__ import annotations
@@ -158,16 +166,59 @@ def stratified_pick(keys: list[str], cells: list, objects: list, n: int, seed: i
     return idx, alloc
 
 
+def with_bstar_zero(windows: pa.Table) -> pa.Table:
+    """The same windows with ``bstar_per_earth_radii`` set to 0; every other column kept.
+
+    SGP4 reads drag only through B* (``sgp4init``; the mean-motion derivatives are not
+    used by SGP4 propagation), so this is SGP4 without drag on the same mean elements.
+    """
+    i = windows.schema.get_field_index("bstar_per_earth_radii")
+    field = windows.schema.field(i)
+    return windows.set_column(i, field, pa.array(np.zeros(windows.num_rows), type=field.type))
+
+
+def write_bstar0_copy(windows: pa.Table, manifest: dict, src_dir: Path, out: Path) -> None:
+    """Write :func:`with_bstar_zero` of the sample and its manifest into ``out``."""
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "windows.parquet"
+    pq.write_table(with_bstar_zero(windows), path, compression="zstd")
+    m = dict(manifest)
+    m.update(
+        written_utc=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        code=generation.code_provenance(REPO),
+        purpose="SGP4-minus-truth breakdown (exploratory): the stratified sample with B* = 0, "
+                "for gravity-only runs on both sides (analysis input, not training data)",
+        modified_columns={"bstar_per_earth_radii": 0.0},
+        unmodified_sample=str((src_dir / "windows.parquet").resolve()),
+        unmodified_sample_sha256=manifest["windows_sha256"],
+        unmodified_sample_manifest_sha256=generation.file_sha256(src_dir / "windows_manifest.json"),
+        windows_sha256=generation.file_sha256(path),
+    )
+    (out / "windows_manifest.json").write_text(json.dumps(m, indent=1) + "\n")
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--windows", type=Path, required=True,
+    p.add_argument("--windows", type=Path,
                    help="windows.parquet the baseline run was generated from")
-    p.add_argument("--baseline-run", type=Path, required=True,
+    p.add_argument("--baseline-run", type=Path,
                    help="the generation run of those windows (its log gives status and strata)")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--n", type=int, default=600)
     p.add_argument("--seed", type=int, default=SEED)
+    p.add_argument("--bstar0-from", type=Path, default=None,
+                   help="a sample directory this script wrote: write its B* = 0 copy to --out")
     args = p.parse_args(argv)
+    if args.bstar0_from is not None:
+        src = args.bstar0_from
+        man = json.loads((src / "windows_manifest.json").read_text())
+        if generation.file_sha256(src / "windows.parquet") != man["windows_sha256"]:
+            raise SystemExit(f"{src}/windows.parquet is not the file its manifest records")
+        write_bstar0_copy(pq.read_table(src / "windows.parquet"), man, src, args.out)
+        print(f"wrote {args.out / 'windows.parquet'} (B* = 0)")
+        return 0
+    if args.windows is None or args.baseline_run is None:
+        p.error("--windows and --baseline-run are required to draw a sample")
 
     windows = pq.read_table(args.windows)
     wm = json.loads((args.windows.parent / "windows_manifest.json").read_text())
