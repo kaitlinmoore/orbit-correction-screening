@@ -23,8 +23,8 @@
 # propagator, EIGEN-6S zonal harmonics (order 0), NRLMSISE-00 drag fed by the
 # project's space-weather copy, Cd 2.2 with area-to-mass from B*, DOP853 at about 1 m
 # position tolerance. The truth-definition settings below (zonal degree, NRLMSISE-00
-# local solar time and switch 9, maximum step, start rule, re-entry) were decided by
-# Kaitlin on 2026-11-23 after review; the start rule was changed by her on 2026-11-25
+# local solar time and switch 9, maximum step, start rule, re-entry) were decided on
+# 2026-11-23 after review; the start rule was changed on 2026-11-25
 # (see [truth.start]).
 
 [truth]
@@ -111,7 +111,7 @@ min_step_s = 0.001
 max_step_s = 180.0
 
 [truth.start]
-# Start rule. Decided by Kaitlin on 2026-11-25: "fit_to_sgp4_before_epoch" with a
+# Start rule. Decided on 2026-11-25: "fit_to_sgp4_before_epoch" with a
 # 0.25-day span at 60 s, replacing "preserve_sgp4_mean_motion" (decided 2026-11-23).
 # Evidence (scripts/fitted_start_comparison.py, 2026-11-24): a start at the SGP4 epoch
 # state leaves a phase-dependent along-track drift that a model would learn (spread of
