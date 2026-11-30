@@ -24,7 +24,8 @@ What is library behaviour and what is ours
   :func:`write_space_weather_copy` (never CelesTrak's file, never the bundle's
   CSSI file), and the guards that refuse a window outside the range that copy was
   checked for or inside the 41-day data-end margin; the re-entry status and the
-  initial-altitude guard; the JVM rules and the worker pool.
+  initial-altitude guard; the JVM rules and the worker pool; the optional
+  calibrated area-to-mass rules (below).
 
 The JVM rules
 -------------
@@ -95,6 +96,17 @@ residuals at t0 are about 2 m. It keeps the phase-dependent drift above.
 one state with no SGP4 samples (physics tests, the settings scripts, the brahe
 cross-check) name one of these rules explicitly.
 
+Area-to-mass rule
+-----------------
+``[truth.drag] area_to_mass_rule``, default ``"bstar"`` (the configured truth): A/m from
+B* through SGP4's reference density (:func:`area_to_mass_from_bstar`). Two calibrated
+rules exist for labelled truth variants only (exploratory, 2026-11-29); each scales
+that A/m by a factor computed in the worker from the fitted start's SGP4 samples
+(:class:`Sgp4FitSamples`, all at or before the epoch) and truth's own atmosphere, so
+truth's drag at the start matches the drag the element set implies
+(:func:`calibrate_area_to_mass`). The fit and the forward run then fly the calibrated
+A/m. An explicit ``area_to_mass_m2_per_kg`` is used as given under any rule.
+
 Reproducibility
 ---------------
 The same job gives the same trajectory to about a millimetre, not bit for bit:
@@ -138,6 +150,15 @@ EPOCH_START_RULE = "preserve_sgp4_mean_motion"
 START_RULES = (EPOCH_START_RULE, "sgp4_state_direct", FIT_START_RULE)
 #: Outcomes of a fitted start (:class:`StartFit`); only ``converged`` gives a trajectory.
 FIT_STATUSES = ("converged", "not_converged", "diverged")
+#: The configured area-to-mass rule: A/m from B* through SGP4's reference density.
+BSTAR_AREA_TO_MASS_RULE = "bstar"
+#: Exploratory calibrations of the B*-derived A/m (truth variants only; see
+#: :func:`calibrate_area_to_mass` and "Calibrated drag" in docs/methodology.md).
+CALIBRATED_AREA_TO_MASS_RULES = ("bstar_density_ratio", "bstar_decay_match")
+#: Rules accepted in ``[truth.drag] area_to_mass_rule``.
+AREA_TO_MASS_RULES = (BSTAR_AREA_TO_MASS_RULE, *CALIBRATED_AREA_TO_MASS_RULES)
+#: SGP4's Earth radius (WGS-72, km): the unit of B* and of SGP4's density model.
+SGP4_EARTH_RADIUS_KM = 6378.135
 
 _DAY_S = 86400.0
 
@@ -188,6 +209,19 @@ class TruthConfig:
     fit_max_iterations: int = 8
     fit_tolerance_m: float = 1.0e-3
     fit_tolerance_m_s: float = 1.0e-6
+    # Area-to-mass rule ([truth.drag] area_to_mass_rule). "bstar" is the configured
+    # truth; the calibrated rules exist for labelled truth variants (exploratory,
+    # 2026-11-29) and need the fitted start's SGP4 samples.
+    area_to_mass_rule: str = BSTAR_AREA_TO_MASS_RULE
+    # SGP4's density model, rho = rho0 ((q0 - s) / (r - s))^4 ([truth.drag.calibration]):
+    # reference altitude q0 and the parameter s above SGP4's spherical Earth, km. s is
+    # SGP4's value for perigees at or above 156 km; lower perigees get SGP4's own
+    # adjustment (sgp4_density_s_km).
+    sgp4_density_q0_km: float = 120.0
+    sgp4_density_s_km: float = 78.0
+    # Decay match only: span before the epoch over which the decays are matched, s.
+    # None: the fit span.
+    decay_span_s: float | None = None
 
     def __post_init__(self) -> None:
         if self.zonal_degree < 0 or self.zonal_degree == 1:
@@ -231,6 +265,26 @@ class TruthConfig:
             raise ValueError("fit_max_iterations must be >= 1")
         if self.jvm_active_processor_count < 0:
             raise ValueError("jvm_active_processor_count must be >= 0 (0 = no cap)")
+        if self.area_to_mass_rule not in AREA_TO_MASS_RULES:
+            raise ValueError(
+                f"area_to_mass_rule must be one of {AREA_TO_MASS_RULES}, "
+                f"got {self.area_to_mass_rule!r}"
+            )
+        if not 0 < self.sgp4_density_s_km < self.sgp4_density_q0_km:
+            raise ValueError("SGP4 density model needs 0 < s < q0")
+        if self.area_to_mass_rule != BSTAR_AREA_TO_MASS_RULE:
+            # The calibrations read SGP4 states before the epoch, which only the fitted
+            # start's samples provide.
+            if self.start_rule != FIT_START_RULE:
+                raise ValueError(
+                    f"area_to_mass_rule {self.area_to_mass_rule!r} needs the fitted start "
+                    f"rule {FIT_START_RULE!r} (its SGP4 samples before the epoch)"
+                )
+        if self.decay_span_s is not None:
+            # The samples (and the space-weather copy the pipeline writes) cover the fit
+            # span; a longer decay span would need both extended.
+            if not 0 < self.decay_span_s <= self.fit_span_s:
+                raise ValueError("decay_span_s must be positive and at most fit_span_s")
 
 
 def load_truth_config(path: str | Path = CONFIG_PATH) -> TruthConfig:
@@ -248,6 +302,17 @@ def load_truth_config(path: str | Path = CONFIG_PATH) -> TruthConfig:
                      ("fit_tolerance_m", float), ("fit_tolerance_m_s", float)):
         if key in start:
             fit[key] = typ(start[key])
+    # The area-to-mass rule and its calibration settings are optional too: a file that
+    # names no rule (config/truth.toml) is the B* rule, the configured truth.
+    drag = t["drag"]
+    if "area_to_mass_rule" in drag:
+        fit["area_to_mass_rule"] = str(drag["area_to_mass_rule"])
+    cal = drag.get("calibration", {})
+    for key in ("sgp4_density_q0_km", "sgp4_density_s_km"):
+        if key in cal:
+            fit[key] = float(cal[key])
+    if "decay_span_days" in cal:
+        fit["decay_span_s"] = float(cal["decay_span_days"]) * _DAY_S
     return TruthConfig(
         status=t["status"],
         orekit_data_commit=t["data"]["orekit_data_commit"],
@@ -304,6 +369,157 @@ def area_to_mass_from_bstar(bstar_per_er: float, cfg: TruthConfig) -> float:
             "give area_to_mass_m2_per_kg explicitly for this object"
         )
     return 2.0 * bstar_per_er / (cfg.cd * cfg.bstar_reference_density_kg_per_m2_er)
+
+
+# -- Calibrated area-to-mass (exploratory truth variants) ------------------------------
+#
+# Why: with A/m from B*, truth flies SGP4's ballistic coefficient through NRLMSISE-00,
+# but B* was fitted with SGP4's own density model, rho0 ((q0 - s) / (r - s))^4. Where
+# that model's density exceeds NRLMSISE-00's (by 40-90x above 600 km in the breakdown
+# sample), truth decays far more slowly than the element set implies. The calibrated
+# rules scale the B*-derived A/m by a factor k chosen from SGP4 states at or before the
+# epoch, so truth's drag matches the drag the element set implies at the start and then
+# responds to altitude and space weather through NRLMSISE-00:
+#
+#   A/m = k * 2 B* / (Cd rho0)
+#
+# * "bstar_density_ratio" (variant A): k is the ratio of orbit-averaged drag power over
+#   the last revolution before the epoch, SGP4's density model (non-rotating, as SGP4's
+#   theory is) against NRLMSISE-00 with the co-rotating atmosphere, both along SGP4's
+#   states (:func:`density_ratio_factor`).
+# * "bstar_decay_match" (variant B): k is SGP4's mean semimajor-axis decay over a span
+#   before the epoch (from SGP4's own mean elements) over truth's drag-induced decay of
+#   the semimajor axis along the same SGP4 states at the B* A/m (Gauss's equation;
+#   :func:`decay_match_factor`).
+
+
+def sgp4_density_s_km(perigee_alt_km: float, cfg: TruthConfig) -> float:
+    """SGP4's density parameter s (km above its spherical Earth) for a perigee height.
+
+    As in SGP4's initialization (Hoots and Roehrich 1980; Vallado et al. 2006,
+    ``sgp4init``): s = 78 km for a perigee at or above 156 km, perigee - 78 km between
+    98 and 156 km, and 20 km below 98 km. The perigee is SGP4's, from its mean elements
+    above the WGS-72 sphere (``Satrec.altp`` times the Earth radius).
+    """
+    p = float(perigee_alt_km)
+    if p >= 156.0:
+        return float(cfg.sgp4_density_s_km)
+    if p >= 98.0:
+        return p - 78.0
+    return 20.0
+
+
+def sgp4_density_kg_m3(r_km: np.ndarray, perigee_alt_km: float, cfg: TruthConfig) -> np.ndarray:
+    """The density SGP4's drag theory assumes at geocentric radius ``r_km``, kg/m^3.
+
+    ``rho0 ((q0 - s) / (h - s))^4`` with ``h = r - 6378.135 km`` (SGP4's spherical
+    Earth), q0 = 120 km, s from :func:`sgp4_density_s_km`, and ``rho0`` the B* reference
+    density of the config (0.15696615 kg / (m^2 ER) / 6378.135 km = 2.461e-8 kg/m^3).
+    SGP4 never evaluates a density pointwise: its secular drag terms are this power law
+    integrated analytically over the mean orbit. Here it is evaluated along SGP4's
+    osculating states, which is what variant A compares with NRLMSISE-00.
+    """
+    s = sgp4_density_s_km(perigee_alt_km, cfg)
+    h = np.asarray(r_km, dtype=np.float64) - SGP4_EARTH_RADIUS_KM
+    if np.any(h <= s):
+        raise ValueError("SGP4's density model is undefined at or below its s parameter")
+    rho0 = cfg.bstar_reference_density_kg_per_m2_er / (SGP4_EARTH_RADIUS_KM * 1000.0)
+    return rho0 * ((cfg.sgp4_density_q0_km - s) / (h - s)) ** 4
+
+
+def _trapezoid(y: np.ndarray, t: np.ndarray) -> float:
+    return float(np.sum(0.5 * (y[1:] + y[:-1]) * np.diff(t)))
+
+
+def density_ratio_factor(
+    t_s: np.ndarray,
+    r_m: np.ndarray,
+    v_m_s: np.ndarray,
+    rho_truth_kg_m3: np.ndarray,
+    v_atm_m_s: np.ndarray,
+    perigee_alt_km: float,
+    cfg: TruthConfig,
+) -> tuple[float, float, float, float]:
+    """Variant A's factor k from states over one revolution (pure numpy, no JVM).
+
+    Drag power (the rate of orbital-energy loss per unit Cd A/m) is
+    ``P = -1/2 rho |v_rel| (v_rel . v)``. SGP4's theory has no atmospheric rotation, so
+    its power is ``-1/2 rho_SGP4 |v|^3``; truth's uses the velocity relative to the
+    co-rotating atmosphere, as Orekit's drag force does. With the same B* on both
+    sides, equal orbit-averaged power needs
+
+        k = integral rho_SGP4 |v|^3 dt / integral rho_truth |v_rel| (v_rel . v) dt,
+
+    which is the v^3-weighted density ratio times the atmosphere-rotation factor.
+
+    Args:
+        t_s: sample times (increasing), s.
+        r_m, v_m_s: (N, 3) inertial states, m and m/s.
+        rho_truth_kg_m3: truth's density at each state.
+        v_atm_m_s: (N, 3) atmosphere velocity at each state, inertial, m/s.
+        perigee_alt_km: SGP4's perigee height (sets its s parameter).
+        cfg: configuration (SGP4 density settings).
+
+    Returns:
+        ``(k, sgp4_side, truth_side, plain_density_ratio)``: the factor, the two
+        integrals (kg/s^2), and the unweighted time-averaged density ratio
+        ``integral rho_SGP4 dt / integral rho_truth dt``, a diagnostic.
+    """
+    t = np.asarray(t_s, dtype=np.float64)
+    r = np.asarray(r_m, dtype=np.float64)
+    v = np.asarray(v_m_s, dtype=np.float64)
+    rho_t = np.asarray(rho_truth_kg_m3, dtype=np.float64)
+    vrel = v - np.asarray(v_atm_m_s, dtype=np.float64)
+    rho_s = sgp4_density_kg_m3(np.linalg.norm(r, axis=1) / 1000.0, perigee_alt_km, cfg)
+    sgp4_side = _trapezoid(rho_s * np.linalg.norm(v, axis=1) ** 3, t)
+    power_t = rho_t * np.linalg.norm(vrel, axis=1) * np.einsum("ij,ij->i", vrel, v)
+    truth_side = _trapezoid(power_t, t)
+    plain = _trapezoid(rho_s, t) / _trapezoid(rho_t, t)
+    return sgp4_side / truth_side, sgp4_side, truth_side, plain
+
+
+def decay_match_factor(
+    t_s: np.ndarray,
+    r_m: np.ndarray,
+    v_m_s: np.ndarray,
+    rho_truth_kg_m3: np.ndarray,
+    v_atm_m_s: np.ndarray,
+    sgp4_mean_sma_km: np.ndarray,
+    area_to_mass_ref_m2_per_kg: float,
+    mu_m3_s2: float,
+    cfg: TruthConfig,
+) -> tuple[float, float, float]:
+    """Variant B's factor k from states over the decay span (pure numpy, no JVM).
+
+    SGP4's decay: its mean semimajor axis at the last sample (the epoch) minus at the
+    first, from SGP4's own mean elements. Zonal gravity changes no mean semimajor
+    axis, so this is SGP4's drag alone, without noise from short-periodic terms.
+
+    Truth's decay: Gauss's equation for the semimajor axis under a perturbing
+    acceleration, ``da/dt = 2 a^2 / mu (v . a_drag)``, with truth's drag
+    ``a_drag = -1/2 Cd (A/m) rho |v_rel| v_rel`` at the reference A/m, integrated
+    over the same span along the SGP4 states (the truth trajectory sits within about
+    a kilometre of them there, far inside a density scale height). Truth's decay is
+    linear in A/m, so ``k = decay_SGP4 / decay_truth(A/m_ref)``.
+
+    Returns:
+        ``(k, sgp4_decay_km, truth_decay_ref_km)``; both decays are a(epoch) minus
+        a(first sample), negative for a decaying orbit.
+    """
+    t = np.asarray(t_s, dtype=np.float64)
+    r = np.asarray(r_m, dtype=np.float64)
+    v = np.asarray(v_m_s, dtype=np.float64)
+    vrel = v - np.asarray(v_atm_m_s, dtype=np.float64)
+    a_drag = (-0.5 * cfg.cd * float(area_to_mass_ref_m2_per_kg)
+              * np.asarray(rho_truth_kg_m3, dtype=np.float64)[:, None]
+              * np.linalg.norm(vrel, axis=1)[:, None] * vrel)
+    rn = np.linalg.norm(r, axis=1)
+    a = 1.0 / (2.0 / rn - np.einsum("ij,ij->i", v, v) / mu_m3_s2)
+    dadt = 2.0 * a**2 / mu_m3_s2 * np.einsum("ij,ij->i", v, a_drag)
+    truth = _trapezoid(dadt, t) / 1000.0
+    am = np.asarray(sgp4_mean_sma_km, dtype=np.float64)
+    sgp4 = float(am[-1] - am[0])
+    return sgp4 / truth, sgp4, truth
 
 
 def _omm_record_elset(record: dict, epoch_utc: str | None = None):
@@ -439,11 +655,88 @@ def fit_samples_from_elsets(elsets, cfg: TruthConfig):
 
     Args:
         elsets: element sets with the catalog schema (``catalog.ELEMENT_SET_SCHEMA``).
-        cfg: configuration (``fit_span_s``, ``fit_step_s``).
-    """
-    from orbit_correction.cheap_prop import propagate_sgp4_from_epoch
+        cfg: configuration (``fit_span_s``, ``fit_step_s``, ``area_to_mass_rule``).
 
-    return propagate_sgp4_from_epoch(elsets, fit_sample_offsets_s(cfg))
+    Under a calibrated area-to-mass rule each usable result's trajectory is an
+    :class:`Sgp4FitSamples` instead: the same states, plus SGP4's mean semimajor axis
+    at each sample time and its perigee height, which the calibration needs and the
+    worker can't compute without the element set. Under the B* rule nothing changes.
+    """
+    import dataclasses as _dc
+
+    from orbit_correction.cheap_prop import propagate_sgp4_from_epoch, satrecs_from_elsets
+
+    results = propagate_sgp4_from_epoch(elsets, fit_sample_offsets_s(cfg))
+    if cfg.area_to_mass_rule == BSTAR_AREA_TO_MASS_RULE or cfg.atmosphere == "none":
+        return results
+    out = []
+    for res, sat in zip(results, satrecs_from_elsets(elsets), strict=True):
+        tr = res.trajectory
+        if tr is None or not res.status.ok:
+            out.append(res)
+            continue
+        samples = Sgp4FitSamples(
+            norad_id=tr.norad_id, t_tt_s=tr.t_tt_s, r_gcrf_km=tr.r_gcrf_km,
+            v_gcrf_km_s=tr.v_gcrf_km_s, source=tr.source,
+            sgp4_mean_sma_km=sgp4_mean_sma_km(sat, tr.t_tt_s - res.epoch_tt_s),
+            sgp4_perigee_alt_km=float(sat.altp) * SGP4_EARTH_RADIUS_KM,
+        )
+        out.append(_dc.replace(res, trajectory=samples))
+    return out
+
+
+def sgp4_mean_sma_km(sat, offsets_s: np.ndarray) -> np.ndarray:
+    """SGP4's mean semimajor axis (km) at times ``offsets_s`` (s) from its epoch.
+
+    Read from the ``sgp4`` library's ``Satrec.am`` after each ``sgp4_tsince`` call
+    (Earth radii; the single-averaged mean element SGP4 carries, decayed by its drag
+    terms). Elapsed time is SI seconds over 60, as in :mod:`orbit_correction.cheap_prop`.
+
+    Raises:
+        ValueError: for any time after the epoch (only SGP4 before the start may shape
+            the calibration), or an SGP4 error.
+    """
+    off = np.asarray(offsets_s, dtype=np.float64)
+    if np.any(off > 0.0):
+        raise ValueError("SGP4's mean elements are read only at or before the epoch")
+    out = np.empty(off.size)
+    for j, dt in enumerate(off):
+        err, _, _ = sat.sgp4_tsince(float(dt) / 60.0)
+        if err != 0:
+            raise ValueError(f"SGP4 error {err} at {dt:+.1f} s from the epoch")
+        out[j] = float(sat.am) * SGP4_EARTH_RADIUS_KM
+    return out
+
+
+@dataclass(frozen=True)
+class Sgp4FitSamples(Trajectory):
+    """The fitted start's SGP4 samples, with what a calibrated A/m rule needs from SGP4.
+
+    A :class:`~orbit_correction.types.Trajectory` (the same validated states, at or
+    before the epoch) with two extras from the element set, so the truth worker,
+    which never sees element sets, can calibrate A/m:
+
+    Attributes:
+        sgp4_mean_sma_km: shape (N,), SGP4's mean semimajor axis at each sample time
+            (:func:`sgp4_mean_sma_km`), km.
+        sgp4_perigee_alt_km: SGP4's perigee height above its spherical Earth, from the
+            mean elements at the epoch (sets the density model's s), km.
+    """
+
+    sgp4_mean_sma_km: np.ndarray | None = None
+    sgp4_perigee_alt_km: float | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        am = np.array(self.sgp4_mean_sma_km, dtype=np.float64)
+        if am.shape != self.t_tt_s.shape or not np.all(np.isfinite(am)) or np.any(am <= 0):
+            raise ValueError("sgp4_mean_sma_km must be positive and finite, one per sample")
+        am.setflags(write=False)
+        object.__setattr__(self, "sgp4_mean_sma_km", am)
+        p = self.sgp4_perigee_alt_km
+        if p is None or not math.isfinite(float(p)):
+            raise ValueError("sgp4_perigee_alt_km must be finite")
+        object.__setattr__(self, "sgp4_perigee_alt_km", float(p))
 
 
 # --------------------------------------------------------------------------------------
@@ -685,6 +978,9 @@ class TruthResult:
         message: human-readable detail.
         start_fit: the fit's record (:class:`StartFit`) under the fitted rule, else
             None.
+        area_to_mass_calibration: under a calibrated area-to-mass rule, its record
+            (:class:`AreaToMassCalibration`; ``area_to_mass_m2_per_kg`` is then the
+            calibrated value), else None.
     """
 
     norad_id: int
@@ -697,6 +993,126 @@ class TruthResult:
     wall_s: float | None = None
     message: str = ""
     start_fit: StartFit | None = None
+    area_to_mass_calibration: AreaToMassCalibration | None = None
+
+
+@dataclass(frozen=True)
+class AreaToMassCalibration:
+    """Record of one calibrated area-to-mass ratio (:func:`calibrate_area_to_mass`).
+
+    Attributes:
+        rule: the calibrated rule (``CALIBRATED_AREA_TO_MASS_RULES``).
+        area_to_mass_bstar_m2_per_kg: the B*-derived A/m it scales.
+        area_to_mass_m2_per_kg: the calibrated A/m, ``factor`` times the above.
+        factor: k.
+        span_s: length of the sample span used (one revolution for the density ratio,
+            the decay span for the decay match), ending at the epoch.
+        n_samples: SGP4 states used.
+        sgp4_side, truth_side: the two quantities whose ratio is k: the drag-power
+            integrals (kg/s^2) for the density ratio, the semimajor-axis decays (km,
+            truth's at the B* A/m) for the decay match.
+        density_ratio: unweighted time-averaged SGP4 density over truth's density on
+            the same samples (diagnostic, both rules).
+        wall_s: wall-clock time of the calibration.
+    """
+
+    rule: str
+    area_to_mass_bstar_m2_per_kg: float
+    area_to_mass_m2_per_kg: float
+    factor: float
+    span_s: float
+    n_samples: int
+    sgp4_side: float
+    truth_side: float
+    density_ratio: float
+    wall_s: float
+
+
+def calibrate_area_to_mass(
+    initial: Trajectory,
+    samples: Sgp4FitSamples,
+    bstar_per_er: float,
+    cfg: TruthConfig,
+    space_weather: SpaceWeatherCopy | str | Path,
+) -> AreaToMassCalibration:
+    """A calibrated A/m for one object, from SGP4 states at or before the epoch.
+
+    Evaluates truth's atmosphere (NRLMSISE-00 with the run's space-weather copy, the
+    configured switches, Orekit's co-rotating atmosphere velocity) along the SGP4
+    samples, then :func:`density_ratio_factor` (``bstar_density_ratio``, over the last
+    revolution before the epoch: the samples within one SGP4 mean-motion period of
+    it) or :func:`decay_match_factor` (``bstar_decay_match``, over ``decay_span_s``,
+    default the whole fit span). Only samples at or before the epoch exist
+    (:func:`_check_fit_samples` refuses later ones), so nothing after the start enters.
+
+    Raises:
+        ValueError: for the B* rule, fewer than 3 samples in the span, a B* that gives
+            no A/m, or a factor that is not positive and finite.
+        TypeError: for samples without SGP4's extras.
+        SpaceWeatherRangeError: if ``space_weather`` is a :class:`SpaceWeatherCopy`
+            and the span is outside its checked range.
+    """
+    if cfg.area_to_mass_rule not in CALIBRATED_AREA_TO_MASS_RULES:
+        raise ValueError(f"area_to_mass_rule {cfg.area_to_mass_rule!r} is not a calibration")
+    _check_fit_samples(initial, samples)
+    if not isinstance(samples, Sgp4FitSamples):
+        raise TypeError("a calibrated A/m needs Sgp4FitSamples (fit_samples_from_elsets "
+                        "under a calibrated rule)")
+    wall0 = time.perf_counter()
+    ctx = _context(cfg)
+    from org.hipparchus.geometry.euclidean.threed import Vector3D
+
+    atm = ctx.atmosphere(space_weather)
+    a2m_ref = area_to_mass_from_bstar(float(bstar_per_er), cfg)
+    t0 = float(initial.t_tt_s[0])
+    if cfg.area_to_mass_rule == "bstar_density_ratio":
+        a_epoch_m = float(samples.sgp4_mean_sma_km[-1]) * 1000.0
+        span = 2.0 * math.pi * math.sqrt(a_epoch_m**3 / (cfg.sgp4_mu_km3_s2 * 1.0e9))
+    else:
+        span = cfg.fit_span_s if cfg.decay_span_s is None else cfg.decay_span_s
+    # a microsecond of slack so a span equal to a multiple of the step keeps its first
+    # sample
+    keep = samples.t_tt_s >= t0 - span - 1.0e-6
+    if int(keep.sum()) < 3:
+        raise ValueError(f"only {int(keep.sum())} samples in the calibration span")
+    t = samples.t_tt_s[keep]
+    if isinstance(space_weather, SpaceWeatherCopy):
+        # propagate_truth checks the whole run; a direct call is checked here
+        space_weather.check_window(float(t[0]), t0)
+    r = samples.r_gcrf_km[keep] * 1000.0
+    v = samples.v_gcrf_km_s[keep] * 1000.0
+    rho = np.empty(t.size)
+    vatm = np.empty((t.size, 3))
+    for j in range(t.size):
+        date = ctx.date(float(t[j]))
+        pos = Vector3D(*map(float, r[j]))
+        rho[j] = float(atm.getDensity(date, pos, ctx.gcrf))
+        w = atm.getVelocity(date, pos, ctx.gcrf)
+        vatm[j] = (w.getX(), w.getY(), w.getZ())
+    if cfg.area_to_mass_rule == "bstar_density_ratio":
+        k, s_side, t_side, plain = density_ratio_factor(
+            t, r, v, rho, vatm, samples.sgp4_perigee_alt_km, cfg)
+    else:
+        k, s_side, t_side = decay_match_factor(
+            t, r, v, rho, vatm, samples.sgp4_mean_sma_km[keep], a2m_ref, ctx.mu, cfg)
+        rho_s = sgp4_density_kg_m3(np.linalg.norm(r, axis=1) / 1000.0,
+                                   samples.sgp4_perigee_alt_km, cfg)
+        plain = _trapezoid(rho_s, t) / _trapezoid(rho, t)
+    if not (math.isfinite(k) and k > 0):
+        raise ValueError(f"{cfg.area_to_mass_rule}: factor {k!r} is not positive and finite "
+                         f"(SGP4 side {s_side!r}, truth side {t_side!r})")
+    return AreaToMassCalibration(
+        rule=cfg.area_to_mass_rule,
+        area_to_mass_bstar_m2_per_kg=a2m_ref,
+        area_to_mass_m2_per_kg=k * a2m_ref,
+        factor=float(k),
+        span_s=float(t[-1] - t[0]),
+        n_samples=int(t.size),
+        sgp4_side=float(s_side),
+        truth_side=float(t_side),
+        density_ratio=float(plain),
+        wall_s=time.perf_counter() - wall0,
+    )
 
 
 @dataclass(frozen=True)
@@ -1149,6 +1565,15 @@ def propagate_truth(
             ),
         )
 
+    # A calibrated area-to-mass rule replaces the B*-derived A/m before the fit, so the
+    # fit and the forward run fly the same drag. An explicit A/m is never calibrated.
+    calibration = None
+    if (a2m is not None and area_to_mass_m2_per_kg is None
+            and cfg.area_to_mass_rule != BSTAR_AREA_TO_MASS_RULE):
+        calibration = calibrate_area_to_mass(initial, fit_samples, bstar_per_er, cfg,
+                                             space_weather)
+        a2m = calibration.area_to_mass_m2_per_kg
+
     if fitted:
         start, record = fit_start_to_sgp4(
             initial, fit_samples, bstar_per_er, cfg, space_weather,
@@ -1164,6 +1589,7 @@ def propagate_truth(
                 wall_s=time.perf_counter() - wall0,
                 message=f"fitted start {record.status}: {record.message}",
                 start_fit=record,
+                area_to_mass_calibration=calibration,
             )
 
     prop, integ, ctx = build_propagator(cfg, start, a2m, space_weather)
@@ -1218,6 +1644,7 @@ def propagate_truth(
                 f"grid points before that"
             ),
             start_fit=record,
+            area_to_mass_calibration=calibration,
         )
     return TruthResult(
         norad_id=initial.norad_id,
@@ -1228,6 +1655,7 @@ def propagate_truth(
         n_evaluations=n_eval,
         wall_s=time.perf_counter() - wall0,
         start_fit=record,
+        area_to_mass_calibration=calibration,
     )
 
 
@@ -1510,7 +1938,19 @@ def propagate_batch(
 
 
 __all__ = [
+    "AREA_TO_MASS_RULES",
+    "AreaToMassCalibration",
+    "BSTAR_AREA_TO_MASS_RULE",
+    "CALIBRATED_AREA_TO_MASS_RULES",
     "CONFIG_PATH",
+    "SGP4_EARTH_RADIUS_KM",
+    "Sgp4FitSamples",
+    "calibrate_area_to_mass",
+    "decay_match_factor",
+    "density_ratio_factor",
+    "sgp4_density_kg_m3",
+    "sgp4_density_s_km",
+    "sgp4_mean_sma_km",
     "EPOCH_START_RULE",
     "FIT_START_RULE",
     "FIT_STATUSES",

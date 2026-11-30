@@ -30,6 +30,10 @@ EXPECTED_CHANGES = {
     "no_drag": {"atmosphere": "none"},
     "low_order_no_drag": {"zonal_degree": 4, "atmosphere": "none"},
     "low_order_drag": {"zonal_degree": 4},
+    # calibrated drag (exploratory): the area-to-mass rule and, for the decay match,
+    # its span (the fit span, written out)
+    "drag_density_ratio": {"area_to_mass_rule": "bstar_density_ratio"},
+    "drag_decay_match": {"area_to_mass_rule": "bstar_decay_match", "decay_span_s": 21600.0},
 }
 
 
