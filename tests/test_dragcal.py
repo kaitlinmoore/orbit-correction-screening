@@ -103,3 +103,53 @@ def test_solar_spread_is_max_over_min_of_the_bin_medians():
     out = ANALYSIS.solar_spread(tab, {"1 d": 86400.0}, "baseline")
     assert out["x"]["b1"]["1 d"]["spread"] == pytest.approx(4.0)
     assert out["x"]["b1"]["1 d"]["<90"] == 1.0
+
+
+class _StubSpaceWeather:
+    """ap = 10 before t = 0 and 40 after; F10.7 = 100 before and 160 after."""
+
+    def observed(self, t):
+        from types import SimpleNamespace
+
+        late = t >= 0.0
+        return SimpleNamespace(ap_3h_current=40.0 if late else 10.0,
+                               f107_obs_prev_day_sfu=160.0 if late else 100.0)
+
+
+def test_space_weather_change_is_window_mean_minus_the_span_before():
+    dap, df = ANALYSIS.space_weather_change(_StubSpaceWeather(), 0.0, 7 * DAY)
+    assert (dap, df) == (30.0, 60.0)
+    dap, df = ANALYSIS.space_weather_change(_StubSpaceWeather(), 2 * DAY, DAY)
+    assert (dap, df) == (0.0, 0.0)
+
+
+def test_space_weather_dependence_finds_a_planted_correlation():
+    """ap grows as t^2, so the window-minus-before change in ap grows with the epoch; m
+    (mismatch over own drag) is built to grow with the epoch too, so the rank
+    correlation is +1. F10.7 is constant: no correlation is defined. The median |m| is
+    read back."""
+    import warnings
+
+    n = 6
+    t0 = (1.0 + np.arange(n)) * DAY
+    own = np.zeros((n, 3))
+    own[:, 1] = 100.0
+    dmd = np.zeros((n, 3))
+    dmd[:, 1] = np.arange(n) * 1.0  # m = 0, 0.01, ..., 0.05
+
+    class Quadratic:
+        def observed(self, t):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(ap_3h_current=(t / 3600.0) ** 2, f107_obs_prev_day_sfu=100.0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the constant F10.7 input
+        out = ANALYSIS.space_weather_dependence(
+            {"x": {"sgp4_own_drag": own, "drag_model_difference": dmd}},
+            {"altitude_band": np.array(["a"] * n)}, np.full(n, DAY), t0, {"1 d": DAY},
+            Quadratic())
+    cell = out["x"]["a"]["1 d"]
+    assert cell["n"] == n and cell["median_abs_fraction"] == pytest.approx(0.025)
+    assert cell["spearman_dap"] == pytest.approx(1.0)
+    assert cell["spearman_df107"] is None or math.isnan(cell["spearman_df107"])

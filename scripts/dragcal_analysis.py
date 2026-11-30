@@ -6,6 +6,8 @@
         --baseline-run data/derived/residuals/first_batch_v5 \\
         --breakdown-runs data/derived/breakdown/runs \\
         --runs data/derived/dragcal/runs \\
+        --space-weather data/raw/celestrak/SW-All.txt \\
+        --area-to-mass data/derived/dragcal/area_to_mass/area_to_mass.parquet \\
         --out data/derived/dragcal/report
 
 Inputs: the breakdown's stratified train-role sample and its drag-free variant runs
@@ -31,7 +33,8 @@ not recomputed for A and B (``interaction`` is omitted for them).
 Reported (``dragcal.json``, ``dragcal.md``): the target (SGP4 minus truth) under each
 truth by band and horizon; the drag parts at four horizons by band, solar bin and
 eccentricity bin; truth's drag effect over SGP4's own; the spread of the target across
-solar bins; where SGP4 with B* = 0 beats SGP4; which part dominates; the fitted start's
+solar bins; how the drag mismatch left in the target tracks the change in space weather
+during the window; where SGP4 with B* = 0 beats SGP4; which part dominates; the fitted start's
 misfit; the truth cost per window from the generation logs; and the rerun's
 reproduction of the first batch. ``parts.parquet`` holds per-row parts of every truth.
 
@@ -153,6 +156,61 @@ def drag_ratio_table(parts: dict, groups: dict, dt: np.ndarray, hz: dict) -> dic
     return out
 
 
+def space_weather_change(sw, t0_tt_s: float, horizon_s: float,
+                         before_s: float = 0.25 * 86400.0) -> tuple[float, float]:
+    """How space weather during a window differs from the span before its epoch.
+
+    Returns ``(dAp, dF107)``: the mean 3-hour ap over ``[t0, t0 + horizon)`` (every 3 h)
+    minus the mean over ``[t0 - before, t0)``, and the same for the previous day's
+    observed F10.7 (what NRLMSISE-00 reads as daily flux; daily steps, or the value at
+    the start for spans under a day). ``before`` defaults to the fit span, over which
+    the calibrated rules set A/m. Values from ``SpaceWeather.observed``.
+    """
+    def mean_ap(a, b):
+        return float(np.mean([sw.observed(t).ap_3h_current
+                              for t in np.arange(a, b, 3 * 3600.0)]))
+
+    def mean_f107(a, b):
+        ts = np.arange(a, b, 86400.0) if b - a >= 86400.0 else np.array([a])
+        return float(np.mean([sw.observed(t).f107_obs_prev_day_sfu for t in ts]))
+
+    t0 = float(t0_tt_s)
+    return (mean_ap(t0, t0 + horizon_s) - mean_ap(t0 - before_s, t0),
+            mean_f107(t0, t0 + horizon_s) - mean_f107(t0 - before_s, t0))
+
+
+def space_weather_dependence(parts: dict, groups: dict, dt: np.ndarray, t0: np.ndarray,
+                             hz: dict, sw) -> dict:
+    """Per truth, band and horizon (1 d and longer): the drag mismatch left in the
+    target as a fraction of SGP4's own drag displacement, ``m = drag_model_difference_T
+    / sgp4_own_drag_T`` (median |m|), and its Spearman rank correlation with the change
+    in ap and in F10.7 during the window (:func:`space_weather_change`). A calibrated
+    truth that leaves a target driven by space weather shows a strong correlation; one
+    whose target is SGP4's B* term shows none."""
+    out: dict = {}
+    band = groups["altitude_band"]
+    for h, hv in hz.items():
+        if hv < 86400.0 - 1.0:
+            continue
+        at = dt == hv
+        change = {float(x): space_weather_change(sw, x, hv) for x in np.unique(t0[at])}
+        dap = np.array([change[float(x)][0] for x in t0])
+        df = np.array([change[float(x)][1] for x in t0])
+        for truth, p in parts.items():
+            own = p["sgp4_own_drag"][:, 1]
+            m = np.divide(p["drag_model_difference"][:, 1], own, out=np.full(own.size, np.nan),
+                          where=np.abs(own) > 0)
+            for b in sorted(set(band.tolist())):
+                sel = at & (band == b)
+                out.setdefault(truth, {}).setdefault(b, {})[h] = {
+                    "n": int(sel.sum()),
+                    "median_abs_fraction": float(np.nanmedian(np.abs(m[sel]))),
+                    "spearman_dap": BA.spearman(m[sel], dap[sel]),
+                    "spearman_df107": BA.spearman(m[sel], df[sel]),
+                }
+    return out
+
+
 def log_table(logs: dict, wins: list, wband: np.ndarray) -> dict:
     """Cost and fit misfit from the generation logs: per run and band, medians (and
     means of the cost fields over all windows)."""
@@ -184,10 +242,14 @@ def main(argv=None) -> int:
     p.add_argument("--breakdown-runs", type=Path, required=True)
     p.add_argument("--runs", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--space-weather", type=Path, required=True,
+                   help="CelesTrak SW-All.txt (the space-weather dependence)")
     p.add_argument("--area-to-mass", type=Path, default=None,
                    help="area_to_mass.parquet (scripts/dragcal_area_to_mass.py), to report "
                         "the calibration of dropped windows")
     args = p.parse_args(argv)
+    generation.check_same_checkout(REPO)
+    code = generation.code_provenance(REPO)
 
     # ---- sample (as the breakdown loads it) ----
     wman = json.loads((args.sample / "windows_manifest.json").read_text())
@@ -320,7 +382,14 @@ def main(argv=None) -> int:
     wband = np.array([base_log[k]["altitude_band"] for k in win_keys])
     closure = {n: float(np.abs(p["closure_gravity_only"]).max()) for n, p in parts.items()}
 
+    from orbit_correction.spaceweather import parse_spaceweather
+
+    sw_dep = space_weather_dependence(parts, groups, dt, np.asarray(t0, dtype=float), hz,
+                                      parse_spaceweather(args.space_weather))
+
     report = {
+        "code": code,
+        "space_weather_source_sha256": generation.file_sha256(args.space_weather),
         "sample": {"path": str(args.sample.resolve()), "windows_sha256": wman["windows_sha256"],
                    "n_windows": len(wins), "seed": wman["seed"],
                    "n_windows_compared": len(common)},
@@ -343,6 +412,7 @@ def main(argv=None) -> int:
                                                            "drag_model_difference"),
         "bstar0_vs_sgp4": bstar0_table(parts, groups, dt, hz),
         "truth_drag_over_sgp4_drag_T": drag_ratio_table(parts, groups, dt, hz),
+        "space_weather_dependence": sw_dep,
         "dominance_gravity_only_split": dom,
         "logs": log_table({"current (rerun)": logs[RERUN],
                            **{n: logs[r] for n, r in TRUTHS.items() if r}}, win_keys, wband),
@@ -374,6 +444,7 @@ NAMES = {"current": "current (A/m from B*)", "density_ratio": "A: density ratio"
 def markdown(rep: dict, hz: dict) -> list[str]:
     truths = list(TRUTHS)
     out = ["# Calibrated truth drag: what the target becomes (exploratory)", "",
+           f"Analysis code commit {rep['code']['commit'][:12]} (dirty: {rep['code']['dirty']}). "
            f"Sample: {rep['sample']['n_windows']} train-role windows "
            f"(`{rep['sample']['windows_sha256'][:12]}`); parts and targets on the "
            f"{rep['sample']['n_windows_compared']} every truth kept. Median / p95 of |.|, km.",
@@ -433,6 +504,21 @@ def markdown(rep: dict, hz: dict) -> list[str]:
                     vals = " | ".join(fmt(c[b]) for b in _solar_order(bins))
                     out.append(f"| {band} | {h} | {NAMES[t]} | {vals} | {fmt(c['spread'])} |")
         out.append("")
+    out += ["## Space-weather dependence of the drag mismatch", "",
+            "m = drag-model difference T / SGP4's own drag displacement T, per window: median "
+            "|m|, and Spearman correlation of m with the change in 3-hour ap and in F10.7 "
+            "during the window against the fit span before the epoch.", "",
+            "| band | horizon | " + " | ".join(f"{NAMES[t]}: median abs m / rho(ap) / rho(F10.7)"
+                                             for t in truths) + " |",
+            "|---|---|" + "---|" * len(truths)]
+    swd = rep["space_weather_dependence"]
+    for band in swd[truths[0]]:
+        for i, h in enumerate(swd[truths[0]][band]):
+            cells = [f"{fmt(swd[t][band][h]['median_abs_fraction'])} / "
+                     f"{swd[t][band][h]['spearman_dap']:+.2f} / "
+                     f"{swd[t][band][h]['spearman_df107']:+.2f}" for t in truths]
+            out.append(f"| {band if i == 0 else ''} | {h} | " + " | ".join(cells) + " |")
+    out.append("")
     out += ["## SGP4 with B* = 0 against SGP4 (position norm, median km; share of windows "
             "where B* = 0 is closer)", "",
             "| band | horizon | " + " | ".join(NAMES[t] for t in truths) + " |",
