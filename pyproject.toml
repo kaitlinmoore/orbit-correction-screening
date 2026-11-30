@@ -25,8 +25,17 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 module-name = "orbit_correction"
 
+# PyTorch comes from PyTorch's own CUDA 13.0 wheel index (the build that supports the
+# RTX 5080, sm_120). `explicit = true` means only packages pinned to this index in
+# [tool.uv.sources] (torch) are taken from it; everything else comes from PyPI.
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
 [tool.uv.sources]
 orekitdata = { git = "https://gitlab.orekit.org/orekit/orekit-data.git", rev = "2d6edc9118983d95c51303df05db16ada90b7ee2" }
+torch = { index = "pytorch-cu130" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -34,6 +43,8 @@ markers = [
     "network: fetches from the internet; skipped unless ORBIT_NETWORK_TESTS=1",
     "datagen: needs the datagen group (Orekit and a JVM); skipped without it",
     "crosscheck: brahe cross-check; runs only with ORBIT_CROSSCHECK_TESTS=1",
+    "model: needs the model group (torch, PhysicsNeMo); skipped without it",
+    "gpu: needs a CUDA GPU; skipped when CUDA is unavailable",
 ]
 
 [tool.ruff]
@@ -50,6 +61,13 @@ crosscheck = [
 datagen = [
     "orekit-jpype[jdk4py]>=13.1.9.0",
     "orekitdata",
+]
+# Model training and evaluation: PyTorch (cu130 build) and the PhysicsNeMo core package
+# with no CUDA extra (its cu13 extra adds RAPIDS, CuPy and DALI, none of which is used
+# here, and pins numpy below 2.5). Never imports Orekit or JPype.
+model = [
+    "nvidia-physicsnemo==2.3.0",
+    "torch==2.14.1",
 ]
 dev = [
     "ipykernel>=7.4.0",
