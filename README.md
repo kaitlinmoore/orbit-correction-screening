@@ -140,9 +140,25 @@ uv run python scripts/pilot_report.py --run data/derived/residuals/<run-id> \
     --out data/derived/residuals/<run-id>/report
 ```
 
+Models on the development sets (train, `dev` and `dev_time` rows only; the loader refuses any other label and any run not pinned to the current split and residual configs; records and predictions go to `data/derived/models/`; never starts the JVM):
+
+```bash
+# Baselines: SGP4, the constant drift rate, SGP4 with B* = 0 (CPU)
+uv run python scripts/train_baselines.py --run data/derived/residuals/first_batch_v5 \
+    --out data/derived/models/baselines
+# Plain MLP, three seeds (default scaling asinh; name others with --scalings to compare)
+uv run --group model python scripts/train_mlp.py --run data/derived/residuals/first_batch_v5 \
+    --out data/derived/models/scaling_comparison \
+    --scalings raw_km band_horizon asinh horizon_norm --seeds 0 1 2
+# Learning curve on nested train subsets
+uv run --group model python scripts/learning_curve.py --run data/derived/residuals/first_batch_v5 \
+    --out data/derived/models/learning_curve_asinh --sizes 5000 10000 25000 all --seeds 0 1 2
+# Add --rescore to either network script to score saved predictions without training (CPU)
+```
+
 ## Results
 
-No model results yet.
+Exploratory model results (development sets only, on a batch made with the previous truth drag rule, to be replaced): [`docs/methodology.md`](docs/methodology.md), "Model inputs, targets and evaluation". No confirmatory result yet.
 
 Engine verification (not a model result): engine check against the Aerospace/DoC 10 km key on a 727-file subset: 4,163 of 4,163 events, none extra, miss agreement 0.7 mm median (`scripts/compare_aerospace_testset.py`).
 
