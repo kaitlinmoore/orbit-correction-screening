@@ -319,9 +319,10 @@ configuration in `config/truth.toml`). The settings below define it; they were d
 - **Area-to-mass (since 2026-12-01): calibrated to SGP4's own decay over the last
   revolution** (`[truth.drag] area_to_mass_rule = "bstar_decay_match_rev"`,
   `[truth.drag.calibration] decay_span = "revolution"`). The A/m from B* is scaled by k,
-  SGP4's mean semimajor-axis decay over the last revolution before the epoch (one SGP4
-  mean-motion period ending at the epoch, on the fitted start's 60 s samples, so cut to
-  whole samples) over truth's drag-induced decay over the same revolution at the
+  SGP4's mean semimajor-axis decay over the last revolution before the epoch (exactly one
+  SGP4 mean-motion period ending at the epoch: the fitted start's 60 s samples within it,
+  plus SGP4's state one period before the epoch, an extra evaluation the fit doesn't see)
+  over truth's drag-induced decay over the same revolution at the
   B*-derived A/m: A/m = k * 2 B* / (Cd rho0). SGP4's decay is read from the `sgp4`
   library's mean semimajor axis (`Satrec.am`); truth's is Gauss's equation, the integral
   of 2 a^2 / mu (v . a_D) with NRLMSISE-00, the co-rotating atmosphere and the run's space
@@ -943,9 +944,11 @@ rerun with calibrated drag. The decay span is limited to the fit span by the pip
 
 Exploratory, 2026-12-01, the same 600 train-role windows. Code: the rule
 `bstar_decay_match_rev` in `truth_prop` (`calibrate_area_to_mass`, `decay_match_factor`,
-`calibration_span_samples`), `config/truth.toml`, and `scripts/dragcal_decay_rev.py`;
-outputs in `data/derived/dragcal/decay_rev/` and the runs `drag_decay_match_rev` and
-`drag_density_ratio_rerun` in `data/derived/dragcal/runs/`.
+`calibration_span_samples`, `calibration_span_states`), `config/truth.toml`, and
+`scripts/dragcal_decay_rev.py`; outputs in `data/derived/dragcal/decay_rev_exact/` and the
+runs `drag_decay_match_rev_exact` and `drag_density_ratio_rerun` in
+`data/derived/dragcal/runs/`. The rule was first measured with its span cut to whole 60 s
+samples (`decay_rev/`, run `drag_decay_match_rev`); "Exact span" below says what changed.
 
 **Why rule A was replaced.** SGP4's secular drag terms integrate its power-law density
 analytically over the *mean* ellipse (with a J2 term). Rule A evaluates the power law
@@ -962,11 +965,15 @@ carry a correction of up to about 10% that tracked orbits don't show.
 
 with a_SGP4 SGP4's mean semimajor axis from the `sgp4` library (`Satrec.am`), P one SGP4
 mean-motion period from SGP4's mean semimajor axis at the epoch, and truth's drag a_D at
-the B*-derived A/m along SGP4's GCRF states at the fitted start's 60 s samples (the span
-cut to whole samples, 0.99-1.0 of P). These are the samples and the span rule A uses; only
-the SGP4 side and the formula differ. The span setting accepts `"revolution"` as well as a
-number of days (`[truth.drag.calibration] decay_span`); the fixed 0.25-day decay match
-stays as `drag_decay_match.toml`, unchanged.
+the B*-derived A/m along SGP4's GCRF states, integrated by the trapezoid rule over the
+fitted start's 60 s samples within P of the epoch plus SGP4's state at t0 - P. P is not a
+whole number of steps, so the samples alone start up to 60 s after t0 - P; the state at
+t0 - P (and `Satrec.am` there) closes that partial first interval, so the span is exactly
+P. It is one more SGP4 evaluation before the epoch, carried beside the samples
+(`Sgp4FitSamples.span_start`) and never seen by the fit. Rule A uses the same samples
+without it (its span cut to whole samples, 0.99-1.0 of P). The span setting accepts
+`"revolution"` as well as a number of days (`[truth.drag.calibration] decay_span`); the
+fixed 0.25-day decay match stays as `drag_decay_match.toml`, unchanged.
 
 **Checks.**
 - *SGP4 side against the theory.* `truth_prop.sgp4_epoch_decay_rate_km_s` writes out
@@ -976,30 +983,35 @@ stays as `drag_decay_match.toml`, unchanged.
   where the 30 s difference of `Satrec.am` is near round-off), and the library's mean decay
   over the calibration revolution equals that rate times the span to 0.07% (5-95%; largest
   0.46% at 250-400 km, the t^2 terms over one revolution).
+- *Exactly one period* (`tests/test_truth_prop.py`): the span equals P to round-off; with
+  perigee placed in the partial first interval, k from the 60 s samples plus the state at
+  t0 - P equals k from 1 s samples of the same revolution to 1e-3 (measured 6e-5 to 1.5e-4
+  for a two-body orbit in an exponential atmosphere at 300 km, e = 0.05 and 0.08, where the
+  span cut to whole samples is off by 4.8%; 3.7e-4 along SGP4 with NRLMSISE-00 at 300 km,
+  e = 0.05); the fitted start is the same with and without the extra state; a period
+  longer than the fit span gets no start state and the window is refused.
 - *Truth decays as SGP4 does* (`tests/test_truth_prop.py`, independent of the Gauss
   integral): truth flown with the calibrated A/m against a drag-free twin from the same
-  state. Over the calibration revolution truth's decay over SGP4's is 1.003-1.008 at 450 km
+  state. Over the calibration revolution truth's decay over SGP4's is 1.003-1.010 at 450 km
   (e = 0.001), 350 km (e = 0.03) and 300 km (e = 0.08), tolerance 2%; over the next two
-  revolutions 0.983-0.996, tolerance 3%.
+  revolutions 0.989-0.994, tolerance 3%.
 - *Nothing after the epoch:* SGP4 states after the epoch poisoned and mean-element times
   checked, for every calibrated rule; the run is ok and k is unchanged.
-- *Discretisation:* k on the configured 60 s samples against k on 721 samples over exactly
-  one period: median 1.000, 5-95% 0.995-1.007; the largest, 1.047, is an eccentric window
-  at 250-400 km, where truth's drag is concentrated near perigee and the up to 60 s cut
-  from the start of the span can fall there. At e >= 0.02 below 600 km the 95th
-  percentile is 1.021.
+- *Discretisation:* k on the configured 60 s samples plus the state at t0 - P against k
+  on 721 samples over exactly one period: 5-95% 0.9999-1.0001, range 0.9978-1.0008, in
+  every band and eccentricity bin.
 
 **Factor.** k_new / k_A (median, 5-95%, range):
 
 | group | median | 5-95% | range |
 |---|---|---|---|
-| e < 0.001 | 1.000 | 0.994-1.002 | 0.987-1.002 |
-| e 0.001-0.005 | 1.001 | 0.988-1.008 | 0.969-1.013 |
-| e 0.005-0.02 | 1.000 | 0.967-1.035 | 0.919-1.079 |
-| e >= 0.02 | 1.005 | 0.945-1.062 | 0.905-1.094 |
-| e >= 0.02, perigee < 600 km | 1.008 | 0.918-1.082 | 0.905-1.094 |
-| 250-400 km | 0.997 | 0.936-1.073 | 0.905-1.094 |
-| 1,200-2,000 km | 1.001 | 0.997-1.005 | 0.993-1.011 |
+| e < 0.001 | 1.000 | 0.992-1.005 | 0.986-1.007 |
+| e 0.001-0.005 | 1.001 | 0.985-1.008 | 0.968-1.014 |
+| e 0.005-0.02 | 1.000 | 0.967-1.031 | 0.920-1.081 |
+| e >= 0.02 | 1.004 | 0.949-1.061 | 0.908-1.101 |
+| e >= 0.02, perigee < 600 km | 1.010 | 0.921-1.081 | 0.908-1.101 |
+| 250-400 km | 0.997 | 0.936-1.070 | 0.908-1.101 |
+| 1,200-2,000 km | 1.001 | 0.996-1.007 | 0.989-1.012 |
 
 **Decay after the epoch.** For each window and rule, a one-day truth run as configured
 and a drag-free twin from truth's epoch state; truth's drag decay over SGP4's mean decay,
@@ -1008,10 +1020,10 @@ brackets):
 
 | group | 2 rev, A / new | 4 rev, A / new | 1 day, A / new |
 |---|---|---|---|
-| all | 0.072 / 0.064 (1.002 / 1.003) | 0.049 / 0.042 (0.998 / 0.998) | 0.049 / 0.045 (0.997 / 0.998) |
-| e < 0.001 | 0.038 / 0.038 | 0.032 / 0.031 | 0.046 / 0.046 |
-| e >= 0.02 | 0.128 / 0.109 | 0.077 / 0.058 | 0.053 / 0.043 |
-| e >= 0.02, perigee < 600 km | 0.193 / 0.153 | 0.117 / 0.079 | 0.076 / 0.051 |
+| all | 0.072 / 0.065 (1.002 / 1.001) | 0.049 / 0.042 (0.998 / 0.997) | 0.049 / 0.045 (0.997 / 0.998) |
+| e < 0.001 | 0.038 / 0.038 | 0.032 / 0.031 | 0.046 / 0.045 |
+| e >= 0.02 | 0.128 / 0.111 | 0.077 / 0.059 | 0.053 / 0.043 |
+| e >= 0.02, perigee < 600 km | 0.193 / 0.154 | 0.117 / 0.080 | 0.076 / 0.051 |
 | 250-400 km | 0.101 / 0.079 | 0.067 / 0.046 | 0.053 / 0.038 |
 
 The new rule tracks SGP4's own decay more closely where the two rules differ (eccentric,
@@ -1023,32 +1035,46 @@ kept by both, one re-entry in each):
 
 | group | 1 day A | 1 day new | 7 days A | 7 days new |
 |---|---|---|---|---|
-| all | 0.090 / 5.5 | 0.087 / 3.4 | 2.9 / 512 | 2.8 / 468 |
-| 250-400 km | 1.66 / 12.0 | 1.17 / 7.9 | 110 / 1,515 | 133 / 1,112 |
-| 400-600 km | 0.23 / 2.5 | 0.20 / 2.4 | 28 / 355 | 27 / 321 |
-| 600-800 km | 0.10 / 0.43 | 0.099 / 0.47 | 3.8 / 76 | 3.7 / 76 |
-| 800-1,200 km | 0.051 / 0.16 | 0.050 / 0.15 | 0.79 / 10.5 | 0.76 / 8.6 |
-| 1,200-2,000 km | 0.044 / 0.11 | 0.044 / 0.11 | 0.32 / 1.22 | 0.31 / 1.22 |
-| e >= 0.02, perigee < 600 km | 1.06 / 12.0 | 0.25 / 4.8 | 48 / 846 | 64 / 716 |
+| all | 0.090 / 5.5 | 0.087 / 3.3 | 2.9 / 512 | 2.8 / 460 |
+| 250-400 km | 1.66 / 12.0 | 1.02 / 8.3 | 110 / 1,515 | 114 / 1,115 |
+| 400-600 km | 0.23 / 2.5 | 0.20 / 3.1 | 28 / 355 | 27 / 326 |
+| 600-800 km | 0.10 / 0.43 | 0.097 / 0.49 | 3.8 / 76 | 3.7 / 75 |
+| 800-1,200 km | 0.051 / 0.16 | 0.050 / 0.15 | 0.79 / 10.5 | 0.76 / 8.7 |
+| 1,200-2,000 km | 0.044 / 0.11 | 0.044 / 0.11 | 0.32 / 1.22 | 0.31 / 1.21 |
+| e >= 0.02, perigee < 600 km | 1.06 / 12.0 | 0.27 / 4.6 | 48 / 846 | 59 / 680 |
 
 How far the targets move between the rules (| |T|_new - |T|_A |, median / p95, km): at
-7 days 40 / 561 at 250-400 km, 0.88 / 78 at 400-600 km, 0.10 / 2.2 at 600-800 km, 0.02 /
-0.33 at 800-1,200 km and 0.001 / 0.05 at 1,200-2,000 km; by eccentricity 0.03 / 50 (e <
-0.001) and 0.23 / 228 (e >= 0.02). The signed change has a median near zero in every
-group. At 250-400 km truth's 7-day drag displacement is thousands of km, so even the
-0.5-1% change in k of near-circular windows moves their 7-day T by tens of km; the
-higher 7-day median there under the new rule (133 against 110 km) is within the spread
-of 30-window groups (the signed change has a median of -1.6 km, and the new |T| is the
-smaller in 57-66% of the band's windows with e >= 0.001), while its p95 falls.
+7 days 35 / 532 at 250-400 km, 1.6 / 83 at 400-600 km, 0.15 / 2.2 at 600-800 km, 0.03 /
+0.43 at 800-1,200 km and 0.002 / 0.06 at 1,200-2,000 km; by eccentricity 0.06 / 61 (e <
+0.001) and 0.27 / 229 (e >= 0.02). The signed change has a median near zero in every
+group (-3.9 km at 250-400 km). At 250-400 km truth's 7-day drag displacement is thousands
+of km, so even the 0.5-1% change in k of near-circular windows moves their 7-day T by tens
+of km, and the band's median |T| moves by as much between nearly equal rules: 133 km with
+the span cut to whole samples, 114 km with the exact span, 110 km under rule A.
+
+**Exact span.** First measured with the span cut to whole 60 s samples (0.99-1.0 of P),
+the same samples rule A uses. That cut matters more for this rule than for rule A: SGP4's
+mean decay is uniform in time while truth's drag is concentrated near perigee, so a
+perigee pass in the up to 60 s left out moved k by up to 4.7% (0.995-1.007 at 5-95%
+against the 721-sample reference; 95th percentile 1.021 at e >= 0.02 below 600 km). With
+the exact span, k against the span cut to whole samples is 0.993-1.005 (5-95%; 0.955-1.010
+overall; 0.979-1.008 at e >= 0.02 below 600 km). Rule A's k and the 721-sample reference
+are unchanged, to the bit. The decay after the epoch is the same within 0.002 in mean
+|ratio - 1| in every group, because few windows moved by more than 1% and space weather
+after the calibration revolution dominates the spread. Most targets moved little: at 7
+days | |T|_exact - |T|_cut | is 4.3 / 63 km (median / p95) at 250-400 km, 0.48 / 10 km at
+400-600 km and under 0.06 / 1.2 km above 600 km.
 
 **Reproduction.** The rule-A variant file reruns the rule-A run of 2026-11-29 to 0.26 mm
 (largest R, T or N difference over 599 windows and every horizon), and its parsed
-settings hash equals that run's.
+settings hash equals that run's. The exact span changed code, not settings: the runs
+`drag_decay_match_rev` and `drag_decay_match_rev_exact` have the same truth-settings
+hash, and their plans' code commits tell them apart.
 
 **Limits.** One sample of 600 windows; the eccentric low-altitude group has 60. The
-decay check uses SGP4's mean elements after the epoch (a check, never a factor). The
-span is cut to whole 60 s samples, which moves k by up to 4.7% on the most eccentric
-low windows.
+decay check uses SGP4's mean elements after the epoch (a check, never a factor). Truth's
+decay is integrated by the trapezoid rule on 60 s samples: k is within 0.01% (5-95%) and
+at most 0.22% of k on 721 samples over the same period.
 
 ## Models
 
