@@ -60,10 +60,30 @@ cd /mnt/c/dev/GitHub/orbit-correction-screening
 direnv allow                 # .envrc sets UV_PROJECT_ENVIRONMENT=$HOME/.venvs/orbit-correction-screening
 uv sync                      # Python 3.12 from .python-version; locked deps from uv.lock
 uv sync --group datagen --group crosscheck   # for data generation (Orekit, JVM) and the brahe cross-check
+uv sync --group model        # for model training and evaluation (PyTorch cu130, PhysicsNeMo; never the JVM)
 cp .env.example .env         # then fill in Space-Track credentials (only for the download script)
 ```
 
 Without direnv, `export UV_PROJECT_ENVIRONMENT=$HOME/.venvs/orbit-correction-screening` before any `uv` command, so no `.venv/` is created in the repo.
+
+`uv sync` makes the environment match the groups named, so name every group a command needs (for example `uv sync --group datagen --group model`).
+
+### GPU environment
+
+Recorded 2026-11-29 (`nvidia-smi` inside WSL, and the installed packages), the same stack as the lunar-thermal-surrogate project's:
+
+| Component | Version |
+|---|---|
+| GPU | NVIDIA GeForce RTX 5080 Laptop GPU, 16 GB, compute capability 12.0 (`sm_120`, Blackwell) |
+| Windows NVIDIA driver | 621.40 (KMD version reported inside WSL; `nvidia-smi` 620.73.04), CUDA 13.5 |
+| Python | 3.12.16 (uv 0.13.8) |
+| PyTorch | 2.14.1+cu130, from PyTorch's cu130 index (arch list includes `sm_120`) |
+| nvidia-physicsnemo | 2.3.0, core package with no CUDA extra |
+
+- PyTorch comes from `https://download.pytorch.org/whl/cu130`, declared in `pyproject.toml` as an explicit uv index used only for `torch`. The CUDA runtime comes as pip wheels with it; WSL needs no CUDA toolkit and no Linux NVIDIA driver (the Windows driver serves WSL).
+- PhysicsNeMo is the core package. Its `cu13` extra (RAPIDS, CuPy, DALI) is not used here and pins `numpy<2.5`, which conflicts with this repo's `numpy>=2.5.5`. torchvision arrives with PhysicsNeMo's dependencies from PyPI (0.29.2+cu132) and is not used.
+- The universal lock resolves `python-dateutil` to 2.9.0.post0 for every group (botocore, pulled in by PhysicsNeMo, requires it below 3; before the `model` group only jupyter-client used it).
+- `tests/test_baselines.py` checks that a PhysicsNeMo `FullyConnected` network runs forward and backward on the GPU (marker `gpu`), and that the training and evaluation code never imports Orekit or JPype.
 
 ## How to run
 
@@ -120,9 +140,25 @@ uv run python scripts/pilot_report.py --run data/derived/residuals/<run-id> \
     --out data/derived/residuals/<run-id>/report
 ```
 
+Models on the development sets (train, `dev` and `dev_time` rows only; the loader refuses any other label and any run not pinned to the current split and residual configs; records and predictions go to `data/derived/models/`; never starts the JVM):
+
+```bash
+# Baselines: SGP4, the constant drift rate, SGP4 with B* = 0 (CPU)
+uv run python scripts/train_baselines.py --run data/derived/residuals/first_batch_v5 \
+    --out data/derived/models/baselines
+# Plain MLP, three seeds (default scaling asinh; name others with --scalings to compare)
+uv run --group model python scripts/train_mlp.py --run data/derived/residuals/first_batch_v5 \
+    --out data/derived/models/scaling_comparison \
+    --scalings raw_km band_horizon asinh horizon_norm --seeds 0 1 2
+# Learning curve on nested train subsets
+uv run --group model python scripts/learning_curve.py --run data/derived/residuals/first_batch_v5 \
+    --out data/derived/models/learning_curve_asinh --sizes 5000 10000 25000 all --seeds 0 1 2
+# Add --rescore to either network script to score saved predictions without training (CPU)
+```
+
 ## Results
 
-No model results yet.
+Exploratory model results (development sets only, on a batch made with the previous truth drag rule, to be replaced): [`docs/methodology.md`](docs/methodology.md), "Model inputs, targets and evaluation". No confirmatory result yet.
 
 Engine verification (not a model result): engine check against the Aerospace/DoC 10 km key on a 727-file subset: 4,163 of 4,163 events, none extra, miss agreement 0.7 mm median (`scripts/compare_aerospace_testset.py`).
 
