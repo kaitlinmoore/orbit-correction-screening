@@ -75,3 +75,6 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]
+viz = [
+    "matplotlib>=3.11.2",
+]

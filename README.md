@@ -2,7 +2,7 @@
 
 A PhysicsNeMo model that learns the error of SGP4 against a high-fidelity numerical propagator, tested on whether corrected predictions screen low-Earth-orbit conjunctions better than uncorrected SGP4 and classical geometric filters.
 
-Status: data pipeline built (catalog, splits, SGP4 and Orekit truth propagators, curvilinear RTN residuals, the screening engine with classical filters, and residual-dataset generation). Two generation pilots on real historical element sets have run; the first batch (50,000 windows, with a time-held-out development set) is sampled but not yet generated. No model and no model results yet.
+Status: data pipeline built (catalog, splits, SGP4 and Orekit truth propagators, curvilinear RTN residuals, the screening engine with classical filters, and residual-dataset generation). Two generation pilots on real historical element sets have run, and the first batch is generated (50,000 windows, with a time-held-out development set; 49,895 kept, 105 dropped: 75 re-entries, 28 at the SGP4 altitude floor, 2 failed fitted starts). An exploratory breakdown of SGP4's error against truth into gravity and drag parts has run on 600 train-role windows (`docs/methodology.md`). Since 2026-11-29 truth's area-to-mass ratio is calibrated at the epoch to the drag the element set implies; the first batch was generated with the earlier rule (A/m from B* alone) and is to be regenerated. No model and no model results yet.
 
 ## Question
 
@@ -162,6 +162,7 @@ What is implemented here and what is library behaviour:
 ## Limitations and scope
 
 - Truth is a numerical model (Orekit), not tracked positions.
+- Truth's area-to-mass ratio comes from B*, calibrated at the epoch so truth's drag matches SGP4's density model over the last revolution; it inherits B*'s errors (amplified at high altitude), and some calibrated values are implausible for the object (flagged in the generation log, not dropped). After the epoch truth drag follows NRLMSISE-00, so the drag part of the target is NRLMSISE-00 against SGP4's atmosphere, not real decay.
 - v1 covers LEO, non-maneuvering objects only, and the non-maneuvering rule is approximate. None of its parts is a historical maneuver record:
   - The status part uses each object's *current* SATCAT status, not its status at each epoch.
   - It misclassifies non-propulsive operational satellites as maneuverable. TIMED is one example (held out anyway as a validation object).

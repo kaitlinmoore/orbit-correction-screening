@@ -30,9 +30,3 @@ Key deps: nvidia-physicsnemo, torch, sgp4, astropy, numpy, numba, scipy. Truth p
 - Splits are by object and by time. Test objects never appear in training; test epochs come after training epochs.
 - Contracts between components live in src/orbit_correction/types.py and are checked by tests/test_contracts.py. Change them only when the task says so; otherwise raise it.
 - Report errors by altitude band and solar-activity bin. Recall of truth close approaches is the headline screening metric; missed conjunctions are the costly error.
-
-## Working from a handoff
-Tasks on this project come as handoff files in `handoffs/`, which exists only on my machine and is gitignored. State doc: `claude/orchestrator_state.md` in the claude.ai Project "Orbit Correction Screening".
-- If your prompt names or attaches a handoff, use the orchestrated-handoffs skill in worker mode. If the skill isn't available: read the handoff first, then the files it points to; do only its scope; list decisions under open questions in its Report instead of making them; work on the branch it names; fill in its Report (or put it in your final message if you can't write the file).
-- Never commit, quote or link anything from `handoffs/`. Commit messages, PR descriptions and branch names never mention handoffs or task IDs.
-- Don't edit other handoffs or `handoffs/INDEX.md`.

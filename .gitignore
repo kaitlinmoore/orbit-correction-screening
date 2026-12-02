@@ -1,5 +1,6 @@
 # Orchestration files: local only, never committed
 handoffs/
+CLAUDE.local.md
 
 # Planning package: kept out of git for now
 orbit_correction_screening_planning_package.md

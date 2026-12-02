@@ -201,14 +201,21 @@ class Window:
                 self.meta[f"fit_samples_status_{span:g}"] = res.status.message
 
 
+#: The area-to-mass rule this comparison ran with (A/m from B*, the rule until
+#: 2026-11-29), named so a rerun reproduces it.
+AREA_TO_MASS_RULE = T.BSTAR_AREA_TO_MASS_RULE
+
+
 def fit_cfg(span_s: float) -> T.TruthConfig:
-    """The configured truth model under the fitted rule with this span."""
-    return dataclasses.replace(T.load_truth_config(), start_rule=FITTED, fit_span_s=span_s)
+    """The configured truth model under the fitted rule with this span (B* A/m)."""
+    return dataclasses.replace(T.load_truth_config(), start_rule=FITTED, fit_span_s=span_s,
+                               area_to_mass_rule=AREA_TO_MASS_RULE)
 
 
 def current_cfg() -> T.TruthConfig:
-    """The configured truth model under the epoch-state rule, named explicitly."""
-    return dataclasses.replace(T.load_truth_config(), start_rule=CURRENT)
+    """The configured truth model under the epoch-state rule, named explicitly (B* A/m)."""
+    return dataclasses.replace(T.load_truth_config(), start_rule=CURRENT,
+                               area_to_mass_rule=AREA_TO_MASS_RULE)
 
 
 def run_rule(windows, key, cfg, copies, workers, *, span_s=None):
@@ -752,7 +759,8 @@ def main() -> None:
         out = funcs[p](args, out_dir)
         out["meta"] = {
             "part": p, "workers": args.workers, "wall_s": time.perf_counter() - t0,
-            "truth_config": dataclasses.asdict(T.load_truth_config()),
+            "truth_config": dataclasses.asdict(dataclasses.replace(
+                T.load_truth_config(), area_to_mass_rule=AREA_TO_MASS_RULE)),
             "provenance": T.orekit_provenance(), "seed": SEED,
             "solar_epochs": SOLAR_EPOCHS, "phases_deg": PHASES_DEG,
         }

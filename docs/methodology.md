@@ -195,7 +195,8 @@ configuration in `config/truth.toml`). The settings below define it; they were d
   NRLMSISE-00 atmosphere and drag force, Earth orientation (IERS 2010, bundle EOP), the Sun
   (DE-440), the ephemeris output and the altitude event.
 - **Project code:** the configuration and its checks; the B* to area-to-mass relation
-  (A/m = 2 B* / (Cd rho0), Cd 2.2, rho0 = 0.15696615 kg/(m^2 ER)); the start rule; the
+  (A/m = 2 B* / (Cd rho0), Cd 2.2, rho0 = 0.15696615 kg/(m^2 ER)) and its calibration at the
+  epoch (below); the start rule; the
   GCRF/TT/km boundary; reading space weather only from the copy `truth_prop.write_space_weather_copy`
   writes, and refusing windows outside the range that copy was checked for or inside the
   data-end margin; the re-entry status and initial-altitude guard; the JVM rules and the
@@ -315,13 +316,49 @@ configuration in `config/truth.toml`). The settings below define it; they were d
   propagate, a window ending inside the margin, whatever the labels say. Each copy records
   the dates it was checked for; a window outside them is refused, because outside them the
   copy holds forecasts or zero placeholders.
+- **Area-to-mass (since 2026-11-29): calibrated at the epoch** (`[truth.drag]
+  area_to_mass_rule = "bstar_density_ratio"`). The A/m from B* is scaled by k, the ratio of
+  orbit-averaged drag power over the last revolution before the epoch under SGP4's density
+  model (no atmospheric rotation) and under NRLMSISE-00 with the co-rotating atmosphere,
+  both along SGP4's states with the run's space weather:
+  A/m = k * 2 B* / (Cd rho0) (formula and derivation under "Calibrated truth drag" below).
+  Only SGP4 states at or before the epoch enter; the fitted start and the forward run fly
+  the calibrated A/m, and from there NRLMSISE-00 driven by the space-weather copy sets how
+  drag changes. Reason: with A/m from B* alone, truth reproduced 40-90 times less drag than
+  SGP4 above 600 km (the breakdown below), so the target was mostly SGP4's own B* term and
+  SGP4 with B* = 0 beat SGP4 in most windows; calibrated, truth's drag displacement is
+  0.96-1.02 of SGP4's in every band and what is left tracks the change in space weather
+  during the window. The density ratio was chosen over the decay match (the same target,
+  k_A / k_B 0.99-1.01 median) as simpler and slightly closer at 1 day.
+  - *Kept for comparison:* the B* rule, `config/truth_variants/drag_bstar.toml`, the truth of
+    every run before 2026-11-29 (the first batch `first_batch_v5`, the pilots, the
+    breakdown); and the decay match, `drag_decay_match.toml`. A config file that names no
+    rule loads as the B* rule, so saved configs keep their meaning. The calibration needs
+    the fitted start; the settings scripts and physics tests that start from one state
+    name the B* rule.
+  - *Recorded per window* in the generation log: the rule, the A/m truth flew
+    (`area_to_mass_m2_per_kg`), the factor (`area_to_mass_factor`) and the whole
+    calibration record (`area_to_mass_calibration`: the B*-derived A/m, k, span, samples,
+    both power integrals, the plain density ratio), plus the SATCAT object type.
+  - *Flags, not caps or drops* (`config/generation.toml [generation.flags]`): A/m above
+    1 m^2/kg for any object (`area_to_mass_above_threshold`), and above 0.1 m^2/kg for
+    payloads and rocket bodies (`intact_area_to_mass_above_threshold`). The run manifest
+    counts them, overall and by flag, object type and altitude band. Results are reported
+    with and without flagged windows. In the breakdown's sample 16 of 600 windows were
+    above 1 m^2/kg (all debris, 11 at 1,200-2,000 km) and 4 payloads above 0.1 m^2/kg. The
+    B* filter (0 < B* <= 0.01) stays an SGP4-side filter; under calibration it no longer
+    bounds A/m (up to 4.2 m^2/kg in the sample, against 0.058 under the B* rule).
 - **Drag in the residual.** For an object whose A/m comes from B*, Cd has no effect: the
   drag acceleration depends on Cd A/m = 2 B* / rho0 whatever Cd is (Cd matters only when A/m
-  is given directly). Truth drag is then SGP4's own ballistic coefficient flown through
+  is given directly); under the calibration, likewise, as k multiplies the same product.
+  Under the B* rule truth drag is SGP4's own ballistic coefficient flown through
   NRLMSISE-00, so the drag part of the residual is largely the ratio of NRLMSISE-00 density
   to the density SGP4's theory assumes. That ratio depends on altitude and solar activity: it
-  runs from about 1.6 (300 km, November 2024) to 0.01 (650 km and above, 2019). The model
-  learns this function of altitude and F10.7 as much as anything about real drag.
+  runs from about 1.6 (300 km, November 2024) to 0.01 (650 km and above, 2019), and a model
+  would learn this function of altitude and F10.7 as much as anything about real drag. The
+  calibration removes that ratio at the epoch; the drag part left is how NRLMSISE-00's
+  response to altitude and space weather over the window departs from SGP4's static power
+  law (a model-world difference, not one from real decay).
 - **Re-entry:** a window in which the geodetic altitude falls below 120 km returns status
   `reentry` with the truth trajectory up to the crossing, so close approaches before
   re-entry stay usable. A start below 120 km returns `reentry` at once, without propagating.
@@ -583,6 +620,291 @@ pipeline. How the training loader keeps such runs out is settled with the model 
 - **Fit misfit (RMS, m), median / p99 / max by band:** 275 / 3,062 / 3,716 (250-400 km), 60 / 558 / 829 (400-600), 28 / 302 / 623 (600-800), 22 / 197 / 524 (800-1,200), 17 / 123 / 270 (1,200-2,000). The 49 windows above 1 km (flagged, not dropped) are all at 250-400 km; 34 of them are kept windows with |du| above pi/2.
 - **Daily-Ap minus 3-hour ap truth** on 200 windows (all `ok`; a new draw, 11 shared with the first subsample): median (p95) |T| at 7 days 9.9 km (59 km) at 250-400 km, 0.84 km (8.1 km) at 400-600 km, 6 m (0.81 km) at 600-800 km.
 - **Cost:** 5.5 windows/s on 22 workers; truth job 3.75 s median; 5,664 bytes per window. Memory in use on the machine rose from 1.5 GB idle to about 25 GB during the run (22 JVM workers and the parent; the largest single process peaked at 1.4 GB).
+
+## SGP4 minus truth: what the residual is made of (exploratory)
+
+Exploratory, 2026-11-29, train-role windows only. Code: `scripts/breakdown_sample.py`,
+`scripts/breakdown_analysis.py`, truth variants in `config/truth_variants/`; figures in
+`notebooks/sgp4_truth_breakdown.ipynb`; outputs in `data/derived/breakdown/`.
+
+**Sample.** 600 windows of the first batch (`first_batch_v5`), train role and kept by the
+baseline run (status `ok`), 10 in each altitude band x solar bin x eccentricity bin cell (60
+cells), one window per object (600 objects), seed 20261129 on a hash of each window's
+identity. Pooled figures (all, by solar bin, by eccentricity bin) weight every cell equally,
+not as the population does. Windows the baseline dropped (re-entry, the SGP4 floor, two
+failed fits; 0.2% of the batch) have no residual and are not in it.
+
+**Runs.** Every variant runs through `generate_residuals.py --truth-config` into its own run
+id, with its own manifest and resume guard; each variant file changes only the zonal degree
+and the atmosphere of `config/truth.toml` (a test checks it), and keeps the fitted start.
+
+| run | SGP4 | truth | fitted to |
+|---|---|---|---|
+| baseline (the first batch's rows) | with B* | zonals to 36 + NRLMSISE-00 | SGP4 with B* |
+| no drag | with B* | zonals to 36 | SGP4 with B* |
+| low-order, no drag | with B* | J2-J4 | SGP4 with B* |
+| low-order with drag | with B* | J2-J4 + NRLMSISE-00 | SGP4 with B* |
+| no drag, gravity-only | B* = 0 | zonals to 36 | SGP4 with B* = 0 |
+| low-order, gravity-only | B* = 0 | J2-J4 | SGP4 with B* = 0 |
+
+The gravity-only runs read a copy of the sample with B* set to 0 (SGP4 reads drag only
+through B*). They are analysis inputs; their B* column is not the element set's. All 600
+windows are `ok` in every run. Regenerating the first 60 windows with the configured truth
+reproduces the first batch's rows to 0.2 mm (the reproducibility floor).
+
+**Two splits.** Residuals are SGP4 minus truth in curvilinear RTN, in the frame of the SGP4
+state each run used. In one frame, differences of residuals are differences of the truth
+positions' curvilinear coordinates, so splits telescope exactly. The gravity-only runs are
+measured against SGP4 without drag; their truth positions are rebuilt with
+`residuals.states_from_rtn` (round trip 5e-12 km) and measured against SGP4 with B*, so
+every part below is in that one frame.
+
+- *As differences of truth variants* (SGP4 keeps B* throughout): drag part = baseline - no
+  drag; higher-zonal part = no drag - low-order; SGP4 against low-order gravity = the
+  low-order residual. This split is exact, but its third part is not SGP4's gravity theory:
+  it also holds SGP4's own drag displacement (its B* term) and the drag that the no-drag fit
+  absorbs from SGP4's decay over the fit span. At 7 days and 250-400 km its median |T| is
+  3,181 km against the baseline's 1,349 km, and its drag part has the opposite sign to the
+  baseline (signed medians -1,188 and +1,215 km).
+- *Gravity-only on both sides* (the definition of the fitted-start comparison's gravity-only
+  split, B* 0 in SGP4 and no drag in truth): **SGP4 gravity theory against J2-J4**; **higher
+  zonals J5-J36**; and the **drag-model difference**, the rest of the baseline: SGP4's own drag
+  displacement minus truth's drag effect, each with what its fitted start does with drag.
+  This is the split reported below.
+
+**Results** (median |.| over 120 windows per band at 7 days, km; p95 and the other horizons,
+solar bins and eccentricity bins in `breakdown.md`):
+
+| band (km) | baseline T | gravity theory T | higher zonals T | drag-model difference T | SGP4's own drag T | truth's drag T |
+|---|---|---|---|---|---|---|
+| 250-400 | 1,349 | 0.069 | 0.57 | 1,349 | 3,072 | 1,062 |
+| 400-600 | 243 | 0.071 | 0.64 | 243 | 352 | 46 |
+| 600-800 | 35 | 0.052 | 0.40 | 35 | 35 | 0.87 |
+| 800-1,200 | 10.0 | 0.053 | 0.34 | 9.7 | 9.5 | 0.14 |
+| 1,200-2,000 | 0.96 | 0.096 | 0.14 | 0.85 | 0.84 | 0.009 |
+
+- **Along-track is drag; the drag is mostly SGP4's.** The drag-model difference is the largest
+  part (position norm) in every window at 7 days below 600 km, in 94-99% at 600-1,200 km and
+  in 70% at 1,200-2,000 km. At 1 day it is the largest in 89-99% of windows below 800 km and
+  65% at 800-1,200 km. Above 600 km truth's drag effect is 40-90 times smaller than SGP4's own
+  drag displacement (medians), so the drag part of the target there is mostly SGP4's B* term,
+  which truth, flying the same B* through NRLMSISE-00, does not reproduce (the density ratio
+  under "Drag in the residual" above). Consequence: **SGP4 with B* set to 0** is closer to
+  truth than SGP4 is above 400 km: its 7-day median |T| is 46 km (400-600), 1.1 km (600-800),
+  0.50 km (800-1,200) and 0.30 km (1,200-2,000) against SGP4's 243, 35, 10 and 0.96 km; at
+  250-400 km, 1,061 km against 1,349 km.
+- **Space weather enters through truth's drag below 800 km.** Truth's drag effect at 7 days
+  moves with the solar bin by one to three orders of magnitude (400-600 km: 0.40 / 63 /
+  273 km in the < 90 / 90-150 / >= 150 sfu bins; 600-800 km: 0.59 / 0.45 / 6.9 km). SGP4's own
+  drag displacement also differs by bin (400-600 km: 37 / 544 / 626 km), but through B*,
+  which the element set carries at the start.
+- **Gravity is the short-horizon part and the cross-track part.** At 1 hour the gravity
+  theory part is the largest in 44-71% of windows from 600 km up. SGP4's gravity theory
+  against J2-J4 is small: at 7 days about 10 m in R, 50-100 m in T and 20-36 m in N
+  (medians), growing with eccentricity (T 47 m at e < 0.001, 245 m at e >= 0.02). The higher
+  zonals J5-J36 are larger: 7-day medians of 0.06-0.31 km in R and 0.04-0.11 km in N. At 7 days
+  they are the largest part of R from 600 km up and of N from 400 km up. SGP4 against the
+  degree-36 zonals (the sum of the two) leaves 0.36 km median |T| at 800-1,200 km (p95 0.95 km),
+  the same order as the 0.18-0.28 km the fitted-start comparison found on four objects there.
+- **How well the parts add up.** Both splits close to rounding (|baseline - sum of parts|
+  below 5e-13 km), because every part is measured in one frame. What is not additive:
+  - *Order (gravity field and drag):* the truth drag effect under degree-36 zonals minus the
+    same under J2-J4 is 0.62 km median |T| at 7 days at 250-400 km (p95 8.7 km), 25 m at
+    400-600 km and under 0.3 m above 600 km. That is 0.05% of the drag part, but at
+    250-400 km it is as large as the higher-zonal part, so there the higher zonals are not
+    separable from drag at their own size.
+  - *The fit:* the J2-J4 no-drag truth fitted to SGP4 with B* differs from the same fitted to
+    SGP4 without by 107 / 12.6 / 1.2 / 0.34 / 0.03 km (7-day median |T|, by band), about 3.5% of
+    SGP4's own drag displacement in every band, consistent with the fit span's 0.25 days
+    against a 7-day window (3.6%): for an along-track drift a t^2, a drag-free state
+    fitted over a span tau before the epoch picks up a rate error of order a tau, which over a
+    7-day window is of order tau / 7 days of the drift. This, with SGP4's own drag displacement, is what
+    the as-specified split's third part holds besides gravity.
+  - *Frame:* the gravity theory part measured against SGP4 with B* and against SGP4 without
+    differs by 6 m at the 95th percentile (7 days, 250-400 km), 0.1 m median.
+  - *Magnitudes:* the per-window ratio |baseline| / sum of |part| (position norms) has a
+    median of 0.98-1.0 at 7 days below 1,200 km (the parts barely cancel) and 0.68-0.90 at
+    1 hour (they partly do).
+- **Cross-track offset at the first horizon.** At 60 s and 250-400 km, |N| is 34 m median
+  (p95 0.74 km) in the baseline, the same with no drag in truth, and the same gravity-only
+  on both sides; with J2-J4 instead of degree 36 the median is 16 m and the p95 is unchanged.
+  So it is neither drag nor the drag-absorbing fit. The tail is the eccentric orbits: in
+  the e >= 0.02 bin the median is 143 m and the p95 0.97 km in every run, and per window
+  |N| at 60 s rises with eccentricity to about 1 km at e = 0.1 in every band below 800 km
+  (notebook, figure 4). At low eccentricity most of the small offset is the higher zonals
+  (e < 0.001: 19 m with degree 36, 3.6 m with J2-J4). It is the fitted start meeting a
+  cross-track motion of SGP4's that no zonal truth here follows; which SGP4 term is not
+  identified. The span test of the fitted-start comparison (synthetic phases and moved
+  epochs, solar maximum) gave larger median offsets than these real windows. R and T at 60 s,
+  by contrast, are drag: 62 m and 276 m median at 250-400 km in the baseline, 12 m and 8 m
+  gravity-only.
+- **Fit misfit.** The fitted start's RMS misfit at 250-400 km is 171 m median (p90 680 m) in
+  the baseline, 384 m when truth has no drag but SGP4 keeps B*, and 26 m gravity-only on both
+  sides; from 600 km up it is 18-28 m in every run. Its rank correlation with the
+  drag-model difference at 1 day is 0.75 (0.73 at 7 days), with B* 0.69, and with the
+  gravity-only misfit 0.25. The `fit_rms_above_threshold` flag (5 of the sample's windows in
+  the baseline, none gravity-only) therefore marks windows where the two drag models decay
+  most differently over the fit span. It is computed from truth, so it is not available at
+  prediction time.
+
+**Limits.** 600 windows, 120 per band and 40 per band x solar bin; percentiles of the cells
+are rough. Train-role windows of one generated batch, kept windows only. "SGP4's gravity" is
+compared with EIGEN-6S J2-J4 (with its time-variable low-degree terms), not with the WGS-72
+J2, J3 and J4 SGP4 uses, so the gravity theory part includes that constant difference. The
+parts are defined against this project's truth: what is called drag-model difference is the
+difference from NRLMSISE-00 with A/m from B*, not from real decay.
+
+## Calibrated truth drag (exploratory)
+
+Exploratory, 2026-11-29, train-role windows only. The measurement behind the area-to-mass
+rule (see Truth propagation): when it ran, `config/truth.toml`'s rule was A/m from B*
+("current" below, now `config/truth_variants/drag_bstar.toml`); on 2026-11-29 the truth
+adopted rule A. The first batch has not been regenerated under it. Code: the rules in
+`truth_prop` (`[truth.drag] area_to_mass_rule`, `calibrate_area_to_mass`), the variants
+`config/truth_variants/drag_density_ratio.toml` and `drag_decay_match.toml`,
+`scripts/dragcal_area_to_mass.py` and `scripts/dragcal_analysis.py`; outputs in
+`data/derived/dragcal/`.
+
+**Why.** With A/m from B*, truth flies SGP4's ballistic coefficient through NRLMSISE-00. B*
+was fitted with SGP4's own density model, so where that model's density exceeds NRLMSISE-00's
+truth decays far more slowly than the element set implies (the breakdown above: 40-90 times
+less drag displacement above 600 km). The calibrated rules scale the B*-derived A/m by a
+factor k, so that truth's drag at the start matches the drag the element set implies, and
+then let it respond to altitude and space weather through NRLMSISE-00:
+
+    A/m = k * 2 B* / (Cd rho0)
+
+**Two rules** (both from SGP4 states at or before the epoch only; the fitted start and the
+forward run then use the calibrated A/m):
+
+- *Density ratio (A, `bstar_density_ratio`).* SGP4's theory assumes the density
+  rho_SGP4(r) = rho0 ((q0 - s) / (h - s))^4, with h = r - 6378.135 km above its spherical
+  Earth, q0 = 120 km, s = 78 km (SGP4's own adjustment for perigees below 156 km) and rho0
+  the B* reference density (2.461e-8 kg/m^3), and no atmospheric rotation. The drag power
+  per unit mass is P = v . a_D = -1/2 Cd (A/m) rho |v_rel| (v_rel . v), and the semimajor
+  axis falls at da/dt = 2 a^2 P / mu. Equal orbit-averaged power under the two models
+  needs
+
+      k_A = integral rho_SGP4 |v|^3 dt / integral rho_NRLMSISE |v_rel| (v_rel . v) dt,
+
+  taken over the last revolution before the epoch (one SGP4 mean-motion period) along
+  SGP4's GCRF states at 60 s, with NRLMSISE-00 and the co-rotating atmosphere velocity as
+  Orekit gives them for truth (the run's space weather at those times). It is the
+  v^3-weighted density ratio times the atmosphere-rotation factor.
+- *Decay match (B, `bstar_decay_match`).* k_B = (SGP4's mean semimajor-axis decay over the
+  span) / (truth's drag-induced decay over the span at the B*-derived A/m). SGP4's decay is
+  read from its own mean elements (the `sgp4` library's `Satrec.am` at each sample time);
+  zonal gravity changes no mean semimajor axis, so this is SGP4's drag alone. Truth's is
+  Gauss's equation, the integral of 2 a^2 / mu (v . a_D) with truth's drag along the same
+  SGP4 states; it is linear in A/m. The span is the fit span, 0.25 days (the pipeline's
+  samples and space-weather copy cover only that).
+
+What is library behaviour: Orekit's NRLMSISE-00 density and atmosphere velocity; the
+`sgp4` library's mean elements. What is the project's: both formulas, the sampling, and
+evaluating truth's drag along SGP4's states rather than along a truth trajectory (they sit
+within about a kilometre of each other over the span, far inside a density scale height).
+The generation log of these runs does not record the A/m they used (it does from
+2026-11-29); `dragcal_area_to_mass.py` recomputes it with the same function (equal to 5e-14
+against the runs' own space-weather copies).
+
+**Checks** (`tests/test_truth_prop.py`, `tests/test_dragcal.py`): closed-form cases for both
+factors (a known density ratio; the co-rotating equatorial case; circular decay at constant
+density); the drag the decay match integrates equals Orekit's `DragForce` to 1e-12;
+independently of the Gauss integral, truth integrated back over the span with the
+calibrated A/m and without drag decays as SGP4's mean elements do to 0.03-2.1% (four
+cases, 350-700 km); SGP4 states after the epoch poisoned, the calibration and the run are
+unchanged, and every SGP4 time read is at or before the epoch.
+
+**Runs.** The breakdown's sample (600 windows) through `generate_residuals.py
+--truth-config` into `baseline_rerun` (the current truth, for timing and reproduction),
+`drag_density_ratio` and `drag_decay_match`, 16 workers each. The rerun reproduces the
+first batch's rows to 0.3 mm. Under A one window ends in re-entry within the 7 days, under
+B two (a 269 km debris object, k 3.0, A/m 0.055 m^2/kg; and a 358 km payload with B* 9.5e-3,
+k 6.3, A/m 0.35 m^2/kg); comparisons use the 598 windows every truth kept. The drag-free
+runs of the breakdown are reused (they don't depend on the rule).
+
+**Factor and A/m** (median, with 5-95th percentiles, by band):
+
+| band (km) | k_B | A/m from B* (m^2/kg) | calibrated A/m, B (m^2/kg) |
+|---|---|---|---|
+| 250-400 | 2.9 (1.0-10.7) | 0.0076 | 0.014 |
+| 400-600 | 6.8 (1.4-62) | 0.0049 | 0.023 |
+| 600-800 | 30 (5.3-89) | 0.0031 | 0.11 |
+| 800-1,200 | 34 (7.7-107) | 0.0019 | 0.077 |
+| 1,200-2,000 | 37 (16-88) | 0.0014 | 0.050 |
+
+k falls with solar activity (median 67 / 23 / 7.6 in the < 90 / 90-150 / >= 150 sfu bins).
+A and B agree: k_A / k_B has a median of 0.99-1.01 in every band and a 5-95th percentile
+range of 0.91-1.13, the widest at e >= 0.02. SGP4's analytic decay follows its own density
+law closely, so the decay match adds little over the density ratio beyond averaging over
+the span. Over 1 and 3 days instead of 0.25, k_B changes by a median of under 2% and a
+5-95th percentile range of 0.86-1.14 (1 day) and 0.81-1.27 (3 days): the span sets how much
+recent space weather k averages, not whether drag is observable, because both decays are
+computed, not fitted. A decay match fitted to SGP4 *positions* would need a span long enough
+for SGP4's drag drift, less what a fitted state absorbs, to exceed the gravity-only fit
+misfit: an order-of-magnitude estimate gives median 0.1 / 0.23 / 0.65 / 1.4 / 3.9 days by
+band from 250 km up, and up to 15 days at the 95th percentile at 1,200-2,000 km.
+
+**What the target becomes** (median |T|, km; p95 and R, N, solar and eccentricity bins in
+`data/derived/dragcal/report/dragcal.md`):
+
+| band (km) | 1 h current / B | 1 d current / B | 7 d current / A / B | 7 d p95 current / B |
+|---|---|---|---|---|
+| 250-400 | 0.53 / 0.048 | 32 / 2.0 | 1,249 / 110 / 164 | 8,684 / 1,293 |
+| 400-600 | 0.094 / 0.020 | 5.8 / 0.32 | 243 / 28 / 25 | 1,879 / 366 |
+| 600-800 | 0.020 / 0.010 | 0.94 / 0.10 | 35 / 3.8 / 4.2 | 343 / 73 |
+| 800-1,200 | 0.010 / 0.009 | 0.24 / 0.058 | 10.0 / 0.79 / 0.77 | 98 / 13 |
+| 1,200-2,000 | 0.008 / 0.008 | 0.054 / 0.045 | 0.96 / 0.32 / 0.32 | 20 / 1.2 |
+
+- **Truth's drag now follows SGP4's.** Truth's along-track drag displacement over SGP4's own
+  has a median of 0.96-1.02 at 1-7 days in every band under both rules (5-95th percentiles
+  0.75-1.33 at 7 days), against 0.32 at 250-400 km and -0.01 to 0.12 above 400 km under the
+  current rule (7 days).
+- **The target shrinks** in T by 8-13 times at 7 days below 1,200 km and 3 times above; at
+  1 hour 11 times at 250-400 km, where the fitted start no longer absorbs a large drag
+  mismatch. R and N shrink at 250-600 km (7-day medians at 250-400 km: R 5.95 to 1.24 km, N
+  0.52 to 0.21 km); above 600 km they are unchanged, and so are the gravity parts. The fitted start's misfit falls at 250-400 km (median
+  171 to 54 m) and 400-600 km (58 to 31 m); no window is flagged (5 before).
+- **What is left is the drag-model difference after the start**, now 5-12% of SGP4's own
+  drag displacement at 7 days under B (4-10% under A; median |m|, m = drag-model
+  difference T / SGP4's own drag T), and it tracks space weather: m's rank correlation
+  with the change in 3-hour ap during the window, against the fit span, is -0.46 to -0.72
+  at 3-7 days in every band, and with the change in F10.7 -0.18 to -0.59. Under the current rule both are within +-0.21. The
+  spread of the target's median across solar bins is not a clean measure of this, because
+  B* itself varies with solar activity; at 7 days it grows at 400-600 km (26-28 times across
+  bins, against 12) and 600-800 km (5.3-7.0, against 3.6), shrinks at 800-1,200 km (1.5-1.7,
+  against 3.5) and stays similar elsewhere.
+- **Which part dominates.** At 7 days the drag-model difference is still the largest part
+  (position norm) in 78-100% of windows below 800 km, in about half at 800-1,200 km, and
+  in 14-15% at 1,200-2,000 km, where the higher zonals lead (62%). At 1 day it leads in 86%
+  at 250-400 km, 55-64% at 400-600 km and in a third or fewer above.
+- **SGP4 with B* = 0 no longer beats SGP4.** From 1 day on it is closer to truth than SGP4
+  in 0-8% of windows below 800 km, 3-18% at 800-1,200 km and 24-42% at 1,200-2,000 km
+  (69-98% under the current rule); at 1 hour, where B* hardly matters, 23-46%.
+- **Cost.** Truth compute per window is unchanged within the timing noise: median 5.29 s
+  (A) and 5.33 s (B) against 5.22 s for the current rule in the same session (means 5.89,
+  5.89 and 5.93 s), the same median number of force evaluations (50,447; the step cap sets
+  it) and fit passes (3). The calibration itself takes a median 0.03 s (A) and 0.05 s (B)
+  per window.
+
+**Physical sanity.** Under the B* rule the sample's payloads have a median A/m of 0.0013
+m^2/kg and its rocket bodies 0.00056, an order of magnitude below what intact objects usually
+have (of order 0.01, not checked against a reference here). Calibrated (B): payloads 0.012
+(p95 0.052), rocket bodies 0.0083 (p95 0.045), debris 0.083 (p95 0.84). The tail is debris:
+16 windows above 1 m^2/kg, all debris, 11 of them at 1,200-2,000 km, and the largest
+(4.2 m^2/kg) a 1,434 km fragment with B* 8e-3, near the filter's limit. Four payloads exceed
+0.1 m^2/kg: a 358 km cubesat with a drag sail (0.35, plausible), a 391 km probe (0.28), and
+two at 1,239 and 1,578 km (0.87 and 0.22, implausible for those satellites). Where tracking
+barely constrains drag, B* carries other errors, and calibration multiplies them by k (up
+to 135). The B* filter (0 < B* <= 0.01, A/m <= 0.058 m^2/kg under the B* rule) therefore no
+longer bounds A/m under a calibrated rule.
+
+**Limits.** 598 windows of one sample, 120 per band, 40 per band x solar bin. The
+calibration matches truth's drag to the element set at the start only; afterwards truth
+follows NRLMSISE-00, so what remains is a difference between NRLMSISE-00's response and
+SGP4's static power law, not a difference from real decay. Calibrated truth inherits B*'s
+errors at high altitude. The interaction check of the breakdown (drag under J2-J4) was not
+rerun with calibrated drag. The decay span is limited to the fit span by the pipeline.
 
 ## Models
 
@@ -915,6 +1237,12 @@ metrics are this project's code, written with AI assistance and checked by the t
 
 ## Limitations
 
+- **Calibrated drag is model-world.** Truth's A/m is set at the epoch from B* through SGP4's
+  density model, so truth inherits B*'s errors, multiplied by k (up to about 135 at high
+  altitude, where tracking barely constrains drag); a few calibrated A/m values are
+  implausible for the object (flagged, see Truth propagation). After the epoch truth
+  follows NRLMSISE-00, so the drag part of the target measures NRLMSISE-00 against SGP4's
+  power law over the window, not real decay.
 - **Hindsight selection.** The non-maneuvering set is defined with hindsight over the whole
   2015-2025 history, the test period included, and payloads by their SATCAT status of
   2026-11-23. An operator could apply the history rules only up to the screening date. In
