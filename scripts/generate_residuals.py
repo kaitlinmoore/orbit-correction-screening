@@ -19,8 +19,9 @@ this process (no JVM); truth in
 runs this: generation is its own process.
 
 Outputs in ``<out-root>/<run-id>/``: one zstd Parquet file of rows per chunk, one
-JSON-lines log per chunk (one record per window: IDs, epoch, split, strata, status and
-causes, timings, chunk file), a marker per finished chunk, ``run_plan.json`` and
+JSON-lines log per chunk (one record per window: IDs, epoch, split, object type,
+strata, status and causes, timings, the area-to-mass rule, the A/m truth flew and its
+calibration record, flags, chunk file), a marker per finished chunk, ``run_plan.json`` and
 ``run_manifest.json`` (code commit, config hashes, orekit-data commit, the
 space-weather copy's hash and range, last observed day, seed, counts by status, band
 and solar bin). Rerunning the same command skips chunks already written and verified.
@@ -52,7 +53,9 @@ configured -1 (3-hour ap array), labels every output ``dailyap`` and leaves
 ``config/truth.toml`` unchanged. A worker that dies breaks the pool: the chunk is
 retried on a fresh pool (up to three attempts) and the crash is counted in the
 manifest. ``--truth-config`` takes another truth configuration
-(for example a variant start rule); its hash and start rule go into the manifest.
+(for example a variant start rule, or ``config/truth_variants/drag_bstar.toml``, the
+B* area-to-mass rule that runs before 2026-11-29 used); its hash, start rule and
+area-to-mass rule go into the manifest.
 """
 
 from __future__ import annotations
@@ -203,7 +206,8 @@ def main(argv=None) -> int:
     }
     settings = generation.RunSettings(run_id=args.run_id, label=label, chunk_windows=chunk,
                                       n_workers=workers, include_observed=args.include_observed,
-                                      fit_rms_flag_m=gcfg.fit_rms_flag_m)
+                                      fit_rms_flag_m=gcfg.fit_rms_flag_m,
+                                      area_flags=gcfg.area_flags)
     start = time.perf_counter()
 
     def progress(m):

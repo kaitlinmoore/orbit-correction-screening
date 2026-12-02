@@ -25,11 +25,17 @@ SAMPLE = importlib.import_module("breakdown_sample")
 ANALYSIS = importlib.import_module("breakdown_analysis")
 
 VARIANTS = REPO / "config" / "truth_variants"
-#: The fields each variant may change (status always: it names the variant).
+#: The fields each variant may change (status always: it names the variant), against
+#: ``drag_bstar.toml``: config/truth.toml with the B* area-to-mass rule, the truth every
+#: variant was made from (config/truth.toml's rule changed on 2026-11-29).
 EXPECTED_CHANGES = {
     "no_drag": {"atmosphere": "none"},
     "low_order_no_drag": {"zonal_degree": 4, "atmosphere": "none"},
     "low_order_drag": {"zonal_degree": 4},
+    # calibrated drag (exploratory): the area-to-mass rule and, for the decay match,
+    # its span (the fit span, written out)
+    "drag_density_ratio": {"area_to_mass_rule": "bstar_density_ratio"},
+    "drag_decay_match": {"area_to_mass_rule": "bstar_decay_match", "decay_span_s": 21600.0},
 }
 
 
@@ -38,20 +44,44 @@ EXPECTED_CHANGES = {
 # --------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", sorted(EXPECTED_CHANGES))
-def test_variant_differs_from_truth_only_where_named(name):
-    base = dataclasses.asdict(truth_prop.load_truth_config())
+def _changed(base_path, name) -> dict:
+    base = dataclasses.asdict(truth_prop.load_truth_config(base_path))
     var = dataclasses.asdict(truth_prop.load_truth_config(VARIANTS / f"{name}.toml"))
     changed = {k: var[k] for k in base if var[k] != base[k]}
     assert changed.pop("status").startswith(f"truth variant {name}")
-    assert changed == EXPECTED_CHANGES[name]
+    return changed
+
+
+@pytest.mark.parametrize("name", sorted(EXPECTED_CHANGES))
+def test_variant_differs_from_bstar_truth_only_where_named(name):
+    assert _changed(VARIANTS / "drag_bstar.toml", name) == EXPECTED_CHANGES[name]
+    var = truth_prop.load_truth_config(VARIANTS / f"{name}.toml")
     # the fitted start is the configured one in every variant
-    assert var["start_rule"] == truth_prop.FIT_START_RULE
-    assert var["fit_span_s"] == base["fit_span_s"]
+    assert var.start_rule == truth_prop.FIT_START_RULE
+    assert var.fit_span_s == truth_prop.load_truth_config().fit_span_s
+
+
+def test_bstar_variant_is_truth_with_the_bstar_rule():
+    # the comparison rule: config/truth.toml with only the area-to-mass rule changed
+    assert _changed(truth_prop.CONFIG_PATH, "drag_bstar") == {"area_to_mass_rule": "bstar"}
+    assert truth_prop.load_truth_config().area_to_mass_rule == "bstar_density_ratio"
+
+
+def test_density_ratio_variant_is_the_configured_truth():
+    # config/truth.toml adopted the density-ratio rule (2026-11-29); the variant file the
+    # measurement runs used now parses to the configured truth
+    assert _changed(truth_prop.CONFIG_PATH, "drag_density_ratio") == {}
+
+
+def test_breakdown_variants_name_the_bstar_rule():
+    # they reproduce runs made under the B* rule, so they name it rather than inherit it
+    for name in ("no_drag", "low_order_no_drag", "low_order_drag"):
+        text = (VARIANTS / f"{name}.toml").read_text()
+        assert 'area_to_mass_rule = "bstar"' in text, name
 
 
 def test_every_variant_file_is_tested():
-    assert {p.stem for p in VARIANTS.glob("*.toml")} == set(EXPECTED_CHANGES)
+    assert {p.stem for p in VARIANTS.glob("*.toml")} == {*EXPECTED_CHANGES, "drag_bstar"}
 
 
 # --------------------------------------------------------------------------------------

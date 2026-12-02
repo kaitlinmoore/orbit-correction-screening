@@ -108,7 +108,9 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=OUT)
     args = ap.parse_args()
 
-    cfg = dataclasses.replace(T.load_truth_config(), start_rule=T.EPOCH_START_RULE)
+    # an epoch-state start has no SGP4 samples to calibrate A/m from: the B* rule, named
+    cfg = dataclasses.replace(T.load_truth_config(), start_rule=T.EPOCH_START_RULE,
+                              area_to_mass_rule=T.BSTAR_AREA_TO_MASS_RULE)
     recs = Z.load_records()
     samples = Z.sample_states(recs)
     jobs = [
