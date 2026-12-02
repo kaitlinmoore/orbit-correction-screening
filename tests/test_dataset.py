@@ -294,3 +294,91 @@ def test_nested_subsets_are_nested_and_seeded(data):
                                           .window_index[again[3]]))
     with pytest.raises(ValueError):
         D.nested_window_subsets(train, [train.n_windows + 1], 0)
+
+
+# ---- the prediction clip -------------------------------------------------------------
+
+
+def _bands(d: D.ResidualData) -> np.ndarray:
+    return D.altitude_band_index(d.static_column("mean_motion_rev_per_day"),
+                                 d.static_column("eccentricity"), D.default_band_edges())
+
+
+def test_default_scaling_and_clip():
+    assert D.DEFAULT_SCALING == "asinh" and D.DEFAULT_SCALING in D.TARGET_SCALINGS
+    assert D.DEFAULT_CLIP == "global" and D.DEFAULT_CLIP in D.CLIP_GRANULARITIES
+    with pytest.raises(ValueError):
+        D.TargetClip("per_window")
+
+
+def test_clips_are_fitted_on_train_only(data):
+    for g in D.CLIP_GRANULARITIES:
+        with pytest.raises(ValueError):
+            D.TargetClip(g).fit(data, _bands(data))
+
+
+def test_global_clip_is_the_train_range_per_component(data):
+    train = data.only("train")
+    clip = D.TargetClip("global").fit(train, _bands(train))
+    y = train.targets.reshape(-1, 3)
+    np.testing.assert_array_equal(clip.lo, y.min(axis=0))
+    np.testing.assert_array_equal(clip.hi, y.max(axis=0))
+    pred = np.array([[1e9, -1e9, 0.0], [-1e9, 1e9, 1e-4]])
+    got = clip.apply(pred, np.array([60.0, 1e7]), np.array([0, 99]))  # any dt, any band
+    np.testing.assert_array_equal(got, np.clip(pred, y.min(axis=0), y.max(axis=0)))
+
+
+def test_band_horizon_clip_is_the_cell_range_on_the_grid(data):
+    train = data.only("train")
+    band = _bands(train)
+    clip = D.TargetClip("band_horizon").fit(train, band)
+    big = np.full((1, 3), 1e9)
+    for b in np.unique(band):
+        yb = train.targets[band == b]  # (w, H, 3)
+        for h, dt in enumerate(train.dt_s):
+            lo, hi = clip.bounds(np.array([dt]), np.array([b]))
+            np.testing.assert_allclose(lo[0], yb[:, h].min(axis=0), rtol=1e-12, atol=0)
+            np.testing.assert_allclose(hi[0], yb[:, h].max(axis=0), rtol=1e-12, atol=0)
+            np.testing.assert_allclose(clip.apply(big, np.array([dt]), np.array([b]))[0],
+                                       yb[:, h].max(axis=0), rtol=1e-12)
+
+
+def test_band_horizon_clip_works_at_any_dt(data):
+    train = data.only("train")
+    band = _bands(train)
+    clip = D.TargetClip("band_horizon").fit(train, band)
+    b = int(band[0])
+    g = train.dt_s
+    # between two grid horizons: linear in log dt between the two cells' bounds
+    mid = np.sqrt(g[3] * g[4])
+    lo3, hi3 = clip.bounds(g[3:4], np.array([b]))
+    lo4, hi4 = clip.bounds(g[4:5], np.array([b]))
+    lo, hi = clip.bounds(np.array([mid]), np.array([b]))
+    np.testing.assert_allclose(hi[0], 0.5 * (hi3[0] + hi4[0]), rtol=1e-12)
+    np.testing.assert_allclose(lo[0], 0.5 * (lo3[0] + lo4[0]), rtol=1e-12)
+    # at 0 and beyond the last horizon: the end cells
+    lo0, hi0 = clip.bounds(np.array([0.0, 30.0]), np.array([b, b]))
+    np.testing.assert_array_equal(hi0, np.vstack([clip.bounds(g[:1], np.array([b]))[1]] * 2))
+    lo9, hi9 = clip.bounds(np.array([1e7]), np.array([b]))
+    np.testing.assert_array_equal(hi9, clip.bounds(g[-1:], np.array([b]))[1])
+    assert np.all(np.isfinite(lo0)) and np.all(np.isfinite(lo9))
+
+
+def test_band_horizon_clip_falls_back_to_the_global_range_for_a_band_without_train(data):
+    train = data.only("train")
+    band = _bands(train)
+    clip = D.TargetClip("band_horizon").fit(train, band)
+    absent = [b for b in range(int(band.max()) + 3) if b not in set(band.tolist())]
+    lo, hi = clip.bounds(np.full(len(absent), 3600.0), np.array(absent))
+    np.testing.assert_array_equal(lo, np.broadcast_to(clip.lo, lo.shape))
+    np.testing.assert_array_equal(hi, np.broadcast_to(clip.hi, hi.shape))
+
+
+def test_clip_on_windows_matches_rows(data):
+    train = data.only("train")
+    clip = D.TargetClip("band_horizon").fit(train, _bands(train))
+    dev = data.only("dev")
+    pred = np.random.default_rng(0).normal(scale=1e3, size=dev.targets.shape)
+    rows = clip.apply(pred.reshape(-1, 3), np.tile(dev.dt_s, dev.n_windows),
+                      np.repeat(_bands(dev), dev.n_horizons))
+    np.testing.assert_array_equal(clip.apply_windows(dev, pred), rows.reshape(pred.shape))

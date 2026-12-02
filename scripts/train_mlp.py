@@ -1,20 +1,27 @@
-"""Train the plain PyTorch MLP under each target scaling, with seeds, and compare them.
+"""Train the plain PyTorch MLP under one or more target scalings, with seeds, and compare them.
 
     uv run --group model python scripts/train_mlp.py \\
         --run data/derived/residuals/first_batch_v5 \\
         --out data/derived/models/scaling_comparison \\
         --scalings raw_km band_horizon asinh horizon_norm --seeds 0 1 2
 
-For each scaling (``dataset.TARGET_SCALINGS``) and seed: hold out a seeded 10% of the
-train objects for early stopping, fit the input encoder and the target scaler on the
-rest, train the network (``baselines.TrainConfig``: step cap, learning-rate cuts and
-stopping on the held-out objects' loss, best checkpoint kept; ``dev`` and ``dev_time``
-are only scored, never used to stop or to choose a checkpoint), predict ``dev`` and
-``dev_time``, and write the run's record and predictions to ``<out>/<scaling>_seed<k>/``.
-Then score each scaling with all its seeds together (seed mean, spread over seeds,
-bootstrap interval of the seed mean, objects resampled) beside the non-network
+``--scalings`` defaults to ``asinh`` (``dataset.DEFAULT_SCALING``); the others stay
+selectable. For each scaling (``dataset.TARGET_SCALINGS``) and seed: hold out a seeded
+10% of the train objects for early stopping, fit the input encoder, the target scaler
+and the prediction clip on the rest, train the network (``baselines.TrainConfig``: step
+cap, learning-rate cuts and stopping on the held-out objects' loss, best checkpoint
+kept; ``dev`` and ``dev_time`` are only scored, never used to stop or to choose a
+checkpoint), predict ``dev`` and ``dev_time`` with the clip off (the network's own
+output, saved so any clip can be applied later), and write the run's record and predictions to
+``<out>/<scaling>_seed<k>/``. Then score each scaling with all its seeds together (seed
+mean, spread over seeds, bootstrap interval of the seed mean, objects resampled) raw
+and under each clip granularity (``dataset.CLIP_GRANULARITIES``: ``_clip_global``,
+``_clip_band_horizon``, each fitted on the run's fitting part), beside the non-network
 baselines, and write ``report.md`` (with each run's stopping step and whether it hit the
-cap) and ``summary.json``.
+cap, and a table per scaling comparing the clips) and ``summary.json``.
+
+``--rescore`` trains nothing: it scores the runs already in ``--out`` from their saved
+predictions (CPU only).
 
 ``--train-windows N`` trains on a nested subset of N train windows (by window,
 ``dataset.nested_window_subsets`` with ``--subset-seed``); the scalings are then fitted
@@ -61,11 +68,16 @@ def train_one(data: D.ResidualData, train: D.ResidualData, scaling: str, seed: i
     t0 = time.perf_counter()
     ids_digest = hashlib.sha256(np.sort(train.window_index).tobytes()).hexdigest()
     model, log = B.fit_mlp(train, scaling, cfg, seed=seed, device=device)
+    model.clip_enabled = False  # save the network's own output; clips are applied below
+    clips = fit_clips(fit_part(train, cfg.val_fraction, seed))
     rows, preds = [], {}
     for s in sets:
-        preds[s] = data.only(s).predict(model)
-        rows += E.evaluate(E.EvalSet.from_data(data, s), [preds[s]], model=f"mlp_{scaling}",
-                           n_boot=n_boot, seed=boot_seed)
+        d = data.only(s)
+        preds[s] = d.predict(model)
+        es = E.EvalSet.from_data(data, s)
+        for variant, p in clip_variants(d, preds[s], clips).items():
+            rows += E.evaluate(es, [p], model=f"mlp_{scaling}{variant}", n_boot=n_boot,
+                               seed=boot_seed)
     E.write_run(out / name, {
         "experiment": out.name, "run": name, "model": "plain_mlp", "scaling": scaling,
         "created_utc": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
@@ -130,35 +142,84 @@ def load_predictions(out: Path, name: str) -> dict[str, np.ndarray]:
         return {k: z[k].astype(np.float64) for k in z.files}
 
 
-def fit_part_range(train: D.ResidualData, out: Path, name: str) -> tuple[np.ndarray, np.ndarray]:
-    """The train-target range of a run's fitting part (its train windows minus its
-    early-stopping objects, recomputed from the seed and fraction in its record)."""
+#: Scored variants of a network's predictions: raw, then one per clip granularity.
+VARIANTS = ("", *(f"_clip_{g}" for g in D.CLIP_GRANULARITIES))
+
+
+def fit_part(train: D.ResidualData, val_fraction: float, seed: int) -> D.ResidualData:
+    """A run's fitting part: its train windows minus its early-stopping objects."""
+    if val_fraction > 0:
+        return train.select(~D.object_holdout(train.norad_id, val_fraction, seed))
+    return train
+
+
+def recorded_config(out: Path, name: str) -> dict:
+    """The training config a saved run was trained with (its record), for reports."""
+    return json.loads((out / name / "record.json").read_text())["config"]
+
+
+def recorded_fit_part(train: D.ResidualData, out: Path, name: str) -> D.ResidualData:
+    """The fitting part of a saved run, recomputed from the seed and fraction in its record."""
     rec = json.loads((out / name / "record.json").read_text())
-    frac, seed = rec["config"]["val_fraction"], rec["seed"]
-    fit = train.select(~D.object_holdout(train.norad_id, frac, seed)) if frac > 0 else train
-    return B.target_range(fit)
+    return fit_part(train, rec["config"]["val_fraction"], rec["seed"])
+
+
+def fit_clips(fit: D.ResidualData) -> dict[str, D.TargetClip]:
+    """One clip per granularity, fitted on a run's fitting part (as ``fit_mlp`` does)."""
+    band = D.altitude_band_index(fit.static_column("mean_motion_rev_per_day"),
+                                 fit.static_column("eccentricity"), D.default_band_edges())
+    return {g: D.TargetClip(g).fit(fit, band) for g in D.CLIP_GRANULARITIES}
+
+
+def clip_variants(d: D.ResidualData, pred: np.ndarray, clips: dict[str, D.TargetClip]
+                  ) -> dict[str, np.ndarray]:
+    """Raw predictions on ``d``'s windows and each clipped variant, keyed as :data:`VARIANTS`."""
+    out = {"": pred}
+    for g, clip in clips.items():
+        out[f"_clip_{g}"] = clip.apply_windows(d, pred)
+    return out
 
 
 def pooled_rows(data: D.ResidualData, runs: dict[str, tuple[D.ResidualData, list[str]]],
                 out: Path, *, n_boot: int, boot_seed: int) -> list[dict]:
-    """Score each model from its runs' saved predictions, seeds pooled, raw and clamped.
+    """Score each model from its runs' saved predictions, seeds pooled, raw and clipped.
 
     ``runs`` maps a model label to (its train windows, its run names, one per seed).
-    Each label is scored as is and as ``<label>_clamped`` (predictions clipped to the
-    run's fitting-part target range, ``baselines.clamp_rtn``).
+    Each label is scored as is and as ``<label>_clip_<granularity>`` for every clip
+    granularity, each run's clip fitted on its own fitting part.
     """
     rows = []
     for label, (train, names) in runs.items():
         preds = [load_predictions(out, n) for n in names]
-        ranges = [fit_part_range(train, out, n) for n in names]
+        clips = [fit_clips(recorded_fit_part(train, out, n)) for n in names]
         for s in TB.SETS:
             es = E.EvalSet.from_data(data, s)
-            raw = [p[s] for p in preds]
-            rows += E.evaluate(es, raw, model=label, n_boot=n_boot, seed=boot_seed)
-            clamped = [B.clamp_rtn(p, lo, hi) for p, (lo, hi) in zip(raw, ranges, strict=True)]
-            rows += E.evaluate(es, clamped, model=f"{label}_clamped", n_boot=n_boot,
-                               seed=boot_seed)
+            d = data.only(s)
+            per_seed = [clip_variants(d, p[s], c) for p, c in zip(preds, clips, strict=True)]
+            for variant in VARIANTS:
+                rows += E.evaluate(es, [v[variant] for v in per_seed], model=f"{label}{variant}",
+                                   n_boot=n_boot, seed=boot_seed)
     return rows
+
+
+#: The horizons and statistics of the clip comparison.
+CLIP_HORIZONS = ("1 h", "1 d", "7 d")
+CLIP_STATISTICS = (("median_norm", "median norm, km"), ("p95_norm", "95th percentile, km"),
+                   ("max_norm", "largest norm, km"),
+                   ("share_worse", "share of windows made worse than SGP4"))
+
+
+def clip_sections(rows: list[dict], label: str) -> list[str]:
+    """One model raw and under each clip: dev_time block mean and dev, by altitude band."""
+    models = [f"{label}{v}" for v in VARIANTS]
+    out = []
+    for s, scope in (("dev_time", "block_mean"), ("dev", "all")):
+        for stat, what in CLIP_STATISTICS:
+            out += [f"### Clip comparison, {label}: {s} ({scope}), by altitude band ({what})", "",
+                    E.markdown_table(rows, models=models, set_name=s, scope=scope,
+                                     kind="altitude_band", statistic=stat,
+                                     horizons=CLIP_HORIZONS), ""]
+    return out
 
 
 def stopping_table(out: Path, names: list[str]) -> list[str]:
@@ -176,7 +237,7 @@ def stopping_table(out: Path, names: list[str]) -> list[str]:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     add_train_args(p)
-    p.add_argument("--scalings", nargs="+", default=list(D.TARGET_SCALINGS),
+    p.add_argument("--scalings", nargs="+", default=[D.DEFAULT_SCALING],
                    choices=list(D.TARGET_SCALINGS))
     p.add_argument("--train-windows", type=int, default=None)
     p.add_argument("--subset-seed", type=int, default=0)
@@ -198,17 +259,23 @@ def main() -> None:
     runs = {f"mlp_{s}": (train, [f"{s}_seed{k}" for k in a.seeds]) for s in a.scalings}
     rows += pooled_rows(data, runs, a.out, n_boot=a.n_boot, boot_seed=a.boot_seed)
     (a.out / "summary.json").write_text(json.dumps(rows))
+    first = f"{a.scalings[0]}_seed{a.seeds[0]}"
+    cfg_rec = recorded_config(a.out, first)  # as trained, also when only rescoring
     (a.out / "scored_with.json").write_text(json.dumps(software, indent=1))
-    models = ["zero", "drift_band_solar_ecc_median"] + [
-        m for s in a.scalings for m in (f"mlp_{s}", f"mlp_{s}_clamped")]
+    models = list(TB.HEADLINE_BASELINES) + [f"mlp_{s}{v}" for s in a.scalings
+                                            for v in VARIANTS]
     lines = [f"# Plain MLP, target scalings compared, on {data.info.run_id}", ""]
     lines += [f"- {c}" for c in TB.CAVEATS] + [
-        f"- Train windows {train.n_windows}; seeds {a.seeds}; config {cfg.record()}; "
+        f"- Train windows {train.n_windows}; seeds {a.seeds}; config {cfg_rec}; "
         f"misfit mode {a.misfit}.",
-        "- `_clamped`: the same runs' predictions clipped per component to the range of "
-        "their fitting part's train targets (post hoc; evidence only).", ""]
+        "- `_clip_global`: the same runs' predictions clipped per component to the range of "
+        "their fitting part's train targets; `_clip_band_horizon`: to the range per altitude "
+        "band, horizon and component (interpolated in log dt between grid horizons). No "
+        "suffix: the network's own output.", ""]
     lines += stopping_table(a.out, [n for _, ns in runs.values() for n in ns])
     lines += TB.report_sections(rows, models)
+    for s in a.scalings:
+        lines += clip_sections(rows, f"mlp_{s}")
     (a.out / "report.md").write_text("\n".join(lines))
     print(f"wrote {a.out / 'report.md'}")
 

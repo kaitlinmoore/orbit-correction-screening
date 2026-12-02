@@ -29,9 +29,10 @@ window, so a run is held as per-window arrays (identity, labels, the 12 inputs o
 than ``dt_s``) plus one grid ``dt_s`` (H,) and targets (W, H, 3). The loader checks both
 facts and refuses a run where either fails.
 
-Scaling. :class:`FeatureEncoder` and the target scalers (:data:`TARGET_SCALINGS`) are
-fitted on ``train`` windows only (their ``fit`` takes a :class:`ResidualData` and refuses
-one holding other labels). The altitude band a scaler uses is recomputed from the inputs
+Scaling. :class:`FeatureEncoder`, the target scalers (:data:`TARGET_SCALINGS`, default
+:data:`DEFAULT_SCALING`) and the prediction clip (:class:`TargetClip`) are fitted on
+``train`` windows only (their ``fit`` takes a :class:`ResidualData` and refuses one
+holding other labels). The altitude band a scaler uses is recomputed from the inputs
 (mean motion and eccentricity, :func:`altitude_band_index`), never read from the label
 column, so a scaler works on rows that carry no labels, as in screening.
 
@@ -777,10 +778,125 @@ class HorizonNormalised(TargetScaler):
         return z * self._s(dt_s)
 
 
-#: The target scalings compared on the plain MLP. The choice is open (evidence only).
+#: The target scalings compared on the plain MLP; every one stays selectable.
 TARGET_SCALINGS: dict[str, type[TargetScaler]] = {
     c.name: c for c in (RawKm, BandHorizonStandardiser, SignedLog, HorizonNormalised)
 }
+
+#: The default target scaling (2026-12-01): ``asinh``, with the loss the MSE in its
+#: scaled space. On ``first_batch_v5`` it was best or within the intervals from 1 day
+#: on in every altitude band and made the fewest windows worse than SGP4 (methodology,
+#: "Model inputs, targets and evaluation"). To be rechecked on the regenerated batch.
+DEFAULT_SCALING = "asinh"
+
+
+# --------------------------------------------------------------------------------------
+# Prediction clip: the train targets' range (fitted on train)
+# --------------------------------------------------------------------------------------
+
+#: Granularities of :class:`TargetClip`.
+CLIP_GRANULARITIES = ("global", "band_horizon")
+
+#: The clip a trained network applies by default (2026-12-01, pending the comparison of
+#: the two granularities on rescored predictions).
+DEFAULT_CLIP = "global"
+
+
+class TargetClip:
+    """Clips predicted (R, T, N) km to the range of the train targets.
+
+    Why: a network can extrapolate past anything it was trained on, and under the
+    ``asinh`` scaling the inverse is ``sinh``, so a modest overshoot in scaled space
+    becomes an exponentially large residual in km (up to 8e8 km on one ``dev`` window
+    of ``first_batch_v5``). A residual outside every train target's range is not a
+    correction the data supports, so the prediction is clipped to that range, per
+    component, in km.
+
+    Granularities:
+
+    * ``global``: one ``[min, max]`` per component over every train row.
+    * ``band_horizon``: ``[min, max]`` per altitude band, horizon and component over the
+      band's train windows at that horizon, tighter at short horizons and in quiet
+      bands. Between grid horizons both bounds are interpolated linearly in log dt (as
+      :class:`BandHorizonStandardiser` interpolates its statistics); below the first
+      grid horizon and above the last, the end values are used, so any ``dt >= 0``
+      works. A band with no train window gets the global range.
+
+    In km, the clip is the same as clipping the scaled output only when the scaling is
+    one monotone map per component (``raw_km``, ``asinh``); for ``band_horizon`` and
+    ``horizon_norm`` the scaled range differs per cell or per horizon, so the two are
+    not the same. The band is recomputed from the inputs (:func:`altitude_band_index`),
+    as the scalers do. Fitted on train windows only (the fitting part of a run).
+    """
+
+    def __init__(self, granularity: str = DEFAULT_CLIP) -> None:
+        if granularity not in CLIP_GRANULARITIES:
+            raise ValueError(f"clip granularity must be one of {CLIP_GRANULARITIES}, "
+                             f"got {granularity!r}")
+        self.granularity = granularity
+
+    def fit(self, train: ResidualData, band: np.ndarray) -> TargetClip:
+        """Ranges from the train windows' targets; ``band`` is each window's band index."""
+        _require_train(train)
+        y = train.targets
+        self.lo = y.reshape(-1, 3).min(axis=0)
+        self.hi = y.reshape(-1, 3).max(axis=0)
+        if self.granularity == "band_horizon":
+            band = np.asarray(band)
+            self.grid = train.dt_s.copy()
+            nb = int(band.max()) + 1
+            self.present = np.zeros(nb, dtype=bool)
+            self.lo_cell = np.empty((nb, 3, train.n_horizons))
+            self.hi_cell = np.empty((nb, 3, train.n_horizons))
+            for b in range(nb):
+                m = band == b
+                self.present[b] = m.any()
+                yb = y[m] if m.any() else y  # absent band: the global range, per horizon
+                self.lo_cell[b] = yb.min(axis=0).T
+                self.hi_cell[b] = yb.max(axis=0).T
+                if not m.any():
+                    self.lo_cell[b] = self.lo[:, None]
+                    self.hi_cell[b] = self.hi[:, None]
+        return self
+
+    def bounds(self, dt_s: np.ndarray, band: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Lower and upper bounds (N, 3) for rows with these ``dt_s`` and band indices."""
+        n = np.asarray(dt_s).shape[0]
+        if self.granularity == "global":
+            return np.broadcast_to(self.lo, (n, 3)), np.broadcast_to(self.hi, (n, 3))
+        band = np.asarray(band)
+        udt, inv = np.unique(np.asarray(dt_s, dtype=np.float64), return_inverse=True)
+        udt = np.clip(udt, self.grid[0], self.grid[-1])  # ends held (and no log of 0)
+        lo_t = _log_interp(udt, self.grid, self.lo_cell)  # (nb, 3, U)
+        hi_t = _log_interp(udt, self.grid, self.hi_cell)
+        known = (band < self.present.size)
+        known[known] = self.present[band[known]]
+        b = np.where(known, band, 0)
+        lo, hi = lo_t[b, :, inv.ravel()], hi_t[b, :, inv.ravel()]  # (N, 3)
+        lo[~known], hi[~known] = self.lo, self.hi
+        return lo, hi
+
+    def apply(self, pred_km: np.ndarray, dt_s: np.ndarray, band: np.ndarray) -> np.ndarray:
+        """``pred_km`` (N, 3) clipped to the bounds of its rows."""
+        lo, hi = self.bounds(dt_s, band)
+        return np.clip(pred_km, lo, hi)
+
+    def apply_windows(self, data: ResidualData, pred_km: np.ndarray,
+                      band_edges_km: Sequence[float] | None = None) -> np.ndarray:
+        """Predictions (W, H, 3) on ``data``'s windows clipped, rows built from its inputs."""
+        edges = tuple(band_edges_km or default_band_edges())
+        band = altitude_band_index(data.static_column("mean_motion_rev_per_day"),
+                                   data.static_column("eccentricity"), edges)
+        rows = self.apply(np.asarray(pred_km, dtype=np.float64).reshape(-1, 3),
+                          np.tile(data.dt_s, data.n_windows), np.repeat(band, data.n_horizons))
+        return rows.reshape(data.n_windows, data.n_horizons, 3)
+
+    def state(self) -> dict[str, Any]:
+        out = {"granularity": self.granularity, "lo_km": self.lo.tolist(),
+               "hi_km": self.hi.tolist()}
+        if self.granularity == "band_horizon":
+            out["bands_present"] = self.present.tolist()
+        return out
 
 
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:

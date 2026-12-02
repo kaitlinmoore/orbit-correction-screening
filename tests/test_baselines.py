@@ -47,6 +47,7 @@ def test_zero_correction_leaves_sgp4_error(data):
 def test_baselines_declare_headline_inputs_only():
     T.check_headline_feature_columns(B.ZeroCorrection())
     T.check_headline_feature_columns(B.ConstantAlongTrackDrift())
+    T.check_headline_feature_columns(B.Sgp4ZeroBstar())
     assert set(B.ConstantAlongTrackDrift().feature_columns) <= set(T.HEADLINE_MODEL_INPUTS)
     assert B.NetworkCorrection.feature_columns == T.HEADLINE_MODEL_INPUTS
 
@@ -57,7 +58,7 @@ def test_constant_drift_recovers_a_known_rate_per_stratum(tmp_path):
     r = F.write_run(tmp_path / "drift", n_train=15, n_dev=5, n_dev_time=5)
     data = D.load_residual_run(r.run_dir)
     train = data.only("train")
-    m = B.ConstantAlongTrackDrift("band_solar_ecc").fit(train)
+    m = B.ConstantAlongTrackDrift("band_solar_ecc", fit_rule="lstsq").fit(train)
     keys = m._keys(train.static_column("mean_motion_rev_per_day"),
                    train.static_column("eccentricity"),
                    train.static_column("asof_f107_obs_trailing81_sfu"))
@@ -141,6 +142,7 @@ def test_training_and_evaluation_code_never_imports_orekit_or_jpype(tmp_path, ru
         evaluation.evaluate(evaluation.EvalSet.from_data(d, "dev"),
                             [d.only("dev").predict(baselines.ConstantAlongTrackDrift().fit(tr))],
                             model="drift", n_boot=5)
+        d.only("dev").predict(baselines.Sgp4ZeroBstar())
         bad = [m for m in sys.modules if m.split(".")[0].lower() in ("jpype", "orekit")]
         assert not bad, bad
         print("clean")
@@ -172,11 +174,17 @@ def test_mlp_training_script_runs_without_the_jvm(tmp_path, run):
     for key in ('"plan_sha256"', '"configs_sha256"', '"code"', '"seed": 0', '"metrics"'):
         assert key in rec
     assert (out / "report.md").is_file()
-    # rescoring from the saved predictions gives the clamped variant too, without training
+    report = (out / "report.md").read_text()
+    for name in ("mlp_asinh_clip_global", "mlp_asinh_clip_band_horizon", "sgp4_bstar0",
+                 "Clip comparison, mlp_asinh"):
+        assert name in report
+    # rescoring from the saved predictions gives the same tables, without training
+    before = (out / "summary.json").read_text()
     code = code.replace('"--steps", "20"', '"--steps", "20", "--rescore"')
     res = _run_blocked(code, tmp_path)
     assert res.returncode == 0, res.stderr
-    assert "mlp_asinh_clamped" in (out / "report.md").read_text()
+    assert (out / "summary.json").read_text() == before
+    assert "'steps': 20" in (out / "report.md").read_text()  # the config as trained
 
 
 # ---- the plain MLP -------------------------------------------------------------------
@@ -315,3 +323,151 @@ def test_clamp_to_the_train_range(data):
     np.testing.assert_array_equal(B.clamp_rtn(pred, lo, hi)[0], [hi[0], lo[1], 0.0])
     with pytest.raises(ValueError):
         B.target_range(data)
+
+
+# ---- defaults ------------------------------------------------------------------------
+
+
+def test_reported_drift_form_and_step_cap_are_the_defaults():
+    m = B.ConstantAlongTrackDrift()
+    assert (m.strata, m.fit_rule, m.shape) == ("band_solar_ecc", "median", "linear")
+    assert B.TrainConfig().steps == 200_000
+
+
+# ---- SGP4 with B* = 0 ----------------------------------------------------------------
+
+_GRID = np.r_[np.geomspace(60.0, 86400.0, 30), np.linspace(1.2 * 86400, 7 * 86400, 30)]
+#: (n rev/day, e, i, RAAN, argp, M, B*): a low draggy orbit, a higher one, one with B* = 0.
+_ELSETS = [(15.9, 0.0005, 51.6, 10.0, 20.0, 30.0, 1e-3),
+           (14.2, 0.0012, 98.0, 200.0, 90.0, 300.0, 2e-4),
+           (15.2, 0.0001, 53.0, 1.0, 359.0, 0.5, 0.0)]
+
+
+def _features(elsets, dts):
+    import pyarrow as pa
+
+    cols = {c: [] for c in B.Sgp4ZeroBstar.feature_columns}
+    for el in elsets:
+        for d in dts:
+            cols["dt_s"].append(float(d))
+            for c, v in zip(B._SGP4_ELEMENT_INPUTS, el, strict=True):
+                cols[c].append(float(v))
+    return pa.table(cols)
+
+
+def test_bstar0_declares_only_what_sgp4_reads():
+    cols = B.Sgp4ZeroBstar.feature_columns
+    assert cols == ("dt_s", "mean_motion_rev_per_day", "eccentricity", "inclination_deg",
+                    "raan_deg", "arg_perigee_deg", "mean_anomaly_deg", "bstar_per_earth_radii")
+    assert "mean_motion_dot" not in cols  # SGP4 ignores it
+    assert not set(cols) & set(T.SPACE_WEATHER_MODEL_INPUTS)
+
+
+def test_bstar0_is_zero_for_an_element_set_with_bstar_zero():
+    got = B.Sgp4ZeroBstar().predict_rtn_km(_features(_ELSETS[2:], _GRID))
+    np.testing.assert_array_equal(got, 0.0)
+
+
+def test_bstar0_drag_case_puts_sgp4_ahead_growing_with_dt():
+    # SGP4's drag runs the published state ahead of the drag-free one: residual T > 0
+    # (cheap ahead), growing with dt, and R < 0 (cheap lower); the correction it implies
+    # moves the position back along track
+    got = B.Sgp4ZeroBstar().predict_rtn_km(_features(_ELSETS[:1], _GRID))
+    t = got[:, 1]
+    late = _GRID >= 86400.0
+    assert np.all(t[late] > 0) and np.all(np.diff(t[late]) > 0)
+    assert t[-1] > 1000.0  # thousands of km after 7 days at this drag
+    assert np.all(got[late, 0] < 0)
+
+
+def test_bstar0_matches_the_gcrf_path_of_generation():
+    # the residual of SGP4 as published (cheap) against SGP4 with B* = 0 (truth), built
+    # as generation builds targets: cheap_prop in GCRF with the real epoch, then
+    # residuals.rtn_from_window
+    import pyarrow as pa
+
+    from orbit_correction import cheap_prop as C
+    from orbit_correction import residuals as R
+    from orbit_correction.frames import utc_to_tt_seconds
+
+    epoch = "2019-03-01T05:06:07"
+    rows = [dict(zip(B._SGP4_ELEMENT_INPUTS, el, strict=True)) | {
+        "norad_id": k + 1, "epoch_utc": epoch, "epoch_tt_s": float(utc_to_tt_seconds(epoch))}
+        for k, el in enumerate(_ELSETS)]
+    pub = C.propagate_sgp4_from_epoch(pa.Table.from_pylist(rows), _GRID, rotation="exact",
+                                      floor_km=None)
+    zero = C.propagate_sgp4_from_epoch(
+        pa.Table.from_pylist([r | {"bstar_per_earth_radii": 0.0} for r in rows]), _GRID,
+        rotation="exact", floor_km=None)
+    got = B.Sgp4ZeroBstar().predict_rtn_km(_features(_ELSETS, _GRID)).reshape(3, -1, 3)
+    for k in range(3):
+        tp, tz = pub[k].trajectory, zero[k].trajectory
+        want = R.rtn_from_window(tp.r_gcrf_km, tp.v_gcrf_km_s, tz.r_gcrf_km)
+        np.testing.assert_allclose(got[k], want, rtol=1e-8, atol=1e-4)  # km
+
+
+def test_bstar0_gives_the_same_value_for_any_set_of_rows():
+    m = B.Sgp4ZeroBstar()
+    full = m.predict_rtn_km(_features(_ELSETS[:2], _GRID)).reshape(2, -1, 3)
+    # one far horizon alone (as in screening), and rows shuffled across element sets
+    far = m.predict_rtn_km(_features(_ELSETS[:1], [_GRID[-1]]))
+    np.testing.assert_allclose(far[0], full[0, -1], rtol=1e-12)
+    tab = _features(_ELSETS[:2], _GRID)
+    perm = np.random.default_rng(1).permutation(tab.num_rows)
+    shuffled = m.predict_rtn_km(tab.take(perm))
+    np.testing.assert_allclose(shuffled, full.reshape(-1, 3)[perm], rtol=1e-12)
+    small_chunks = B.Sgp4ZeroBstar(chunk_elsets=1).predict_rtn_km(tab)
+    np.testing.assert_allclose(small_chunks, full.reshape(-1, 3), rtol=1e-12)
+
+
+def test_bstar0_refuses_a_deep_space_element_set():
+    with pytest.raises(ValueError, match="deep-space"):
+        B.Sgp4ZeroBstar().predict_rtn_km(_features([(2.0, 0.7, 63.4, 0, 270, 0, 1e-4)],
+                                                   [3600.0]))
+
+
+def test_bstar0_through_the_loader(data):
+    dev = data.only("dev")
+    pred = dev.predict(B.Sgp4ZeroBstar())
+    assert pred.shape == dev.targets.shape and np.all(np.isfinite(pred))
+
+
+# ---- the clip built into a trained network -------------------------------------------
+
+
+@needs_torch
+@pytest.mark.model
+@pytest.mark.parametrize("granularity", D.CLIP_GRANULARITIES)
+def test_network_clip_is_on_by_default_and_switchable(data, granularity):
+    import pyarrow as pa
+
+    train = data.only("train")
+    cfg = B.TrainConfig(hidden=8, layers=1, steps=20, batch=32, log_every=10, val_fraction=0.3,
+                        eval_every=5)
+    model, log = B.fit_mlp(train, cfg=cfg, seed=0, device="cpu", clip=granularity)
+    assert log["scaling"] == "asinh" and log["clip"]["granularity"] == granularity
+    assert model.clip_enabled and model.clip.granularity == granularity
+    # the clip was fitted on the fitting part, not the early-stopping objects
+    fit = train.select(~D.object_holdout(train.norad_id, cfg.val_fraction, 0))
+    np.testing.assert_array_equal(model.clip.lo, fit.targets.reshape(-1, 3).min(axis=0))
+    # inflate the output so the clip binds, then compare clip on and off
+    with __import__("torch").no_grad():
+        model.net[-1].bias.add_(50.0)
+    dev = data.only("dev")
+    clipped = dev.predict(model)
+    model.clip_enabled = False
+    raw = dev.predict(model)
+    assert np.abs(raw).max() > np.abs(clipped).max()
+    np.testing.assert_array_equal(clipped, model.clip.apply_windows(dev, raw))
+    # any dt > 0: rows off the grid, below the first horizon and beyond the last (the
+    # encoder takes log(dt / 60 s), so dt = 0 itself is not a network input)
+    model.clip_enabled = True
+    tab = dev.feature_table(model).slice(0, 3)
+    tab = tab.set_column(0, "dt_s", pa.array([1.0, 12345.6, 2e6]))
+    out = model.predict_rtn_km(tab)
+    assert np.all(np.isfinite(out))
+    lo, hi = model.clip.bounds(np.array([1.0, 12345.6, 2e6]),
+                               D.altitude_band_index(tab.column("mean_motion_rev_per_day")
+                                                     .to_numpy(), tab.column("eccentricity")
+                                                     .to_numpy(), D.default_band_edges()))
+    assert np.all(out >= lo) and np.all(out <= hi)
