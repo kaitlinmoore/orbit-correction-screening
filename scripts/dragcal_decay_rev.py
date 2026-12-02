@@ -4,13 +4,13 @@
         --sample data/derived/breakdown/windows \\
         --space-weather data/raw/celestrak/SW-All.txt \\
         --rule-a-run data/derived/dragcal/runs/drag_density_ratio_rerun \\
-        --new-run data/derived/dragcal/runs/drag_decay_match_rev \\
+        --new-run data/derived/dragcal/runs/drag_decay_match_rev_exact \\
         --earlier-rule-a-run data/derived/dragcal/runs/drag_density_ratio \\
-        --out data/derived/dragcal/decay_rev --workers 16
+        --out data/derived/dragcal/decay_rev_exact --workers 16
 
 Compares the configured area-to-mass rule, ``bstar_decay_match_rev`` (``config/truth.toml``:
-SGP4's own mean semimajor-axis decay over the last revolution before the epoch against
-truth's Gauss-integral decay over the same revolution), with rule A,
+SGP4's own mean semimajor-axis decay over exactly the last revolution before the epoch
+against truth's Gauss-integral decay over the same revolution), with rule A,
 ``bstar_density_ratio`` (``config/truth_variants/drag_density_ratio.toml``: SGP4's
 power-law density along SGP4's osculating states against NRLMSISE-00 over the same
 revolution), on every window of the stratified train-role sample:
@@ -22,8 +22,8 @@ revolution), on every window of the stratified train-role sample:
    ``sgp4`` library) against SGP4's analytic rate at the epoch from sgp4init's drag
    coefficients (``truth_prop.sgp4_epoch_decay_rate_km_s``, -2 a0 C1, written out
    independently) times the span; and the discretisation, k on the configured 60 s
-   samples (the revolution cut to whole steps) against k on 721 samples spanning
-   exactly one period.
+   samples plus SGP4's state one period before the epoch against k on 721 samples
+   spanning exactly one period.
 2. **Decay** (skipped with ``--skip-decay``). For each window and rule, a fresh one-day
    truth run as configured (fitted start, calibrated A/m) and a drag-free twin from
    truth's own epoch state. The difference of their osculating semimajor axes is truth's
@@ -325,7 +325,8 @@ def markdown(s: dict, info: dict) -> list[str]:
            f"{s['n_windows']} train-role windows. Code commit {info['code']['commit'][:12]} "
            f"(dirty: {info['code']['dirty']}). Calibration failures: {s['errors']}.", ""]
     out += md_table("k_new / k_A", s["k_new_over_k_a"])
-    out += md_table("k_new on the configured 60 s samples / k_new over exactly one period",
+    out += md_table("k_new on the configured 60 s samples and the span's start state / "
+                    "k_new on 721 samples over exactly one period",
                     s["k_new_configured_over_exact_period"])
     out += md_table("SGP4 side (library mean decay over the span) / (analytic rate x span)",
                     s["sgp4_side_over_analytic"], digits=7)
@@ -418,14 +419,15 @@ def main(argv=None) -> int:
             if err:
                 raise SystemExit(f"window {i}: SGP4 error {err} at +{x:.0f} s")
             am_fwd[j] = float(sat.am) * truth_prop.SGP4_EARTH_RADIUS_KM * 1000.0
-        # the SGP4 side against the analytic rate (sgp4init's coefficients, transcribed)
+        # the SGP4 side against the analytic rate (sgp4init's coefficients, transcribed),
+        # over the span the calibration integrates
         rate = truth_prop.sgp4_epoch_decay_rate_km_s(sat)
-        t_kept, keep, _ = truth_prop.calibration_span_samples(
+        t_cal, _, _, am_cal, _ = truth_prop.calibration_span_states(
             float(st.trajectory.t_tt_s[0]), tr, cfg_new)
-        side = float(tr.sgp4_mean_sma_km[-1] - tr.sgp4_mean_sma_km[keep][0])
+        side = float(am_cal[-1] - am_cal[0])
         lib = truth_prop.sgp4_mean_sma_km(sat, np.array([-30.0, 0.0]))
-        pre.append({"period_s": period,
-                    "sgp4_side_over_analytic": side / (rate * float(t_kept[-1] - t_kept[0])),
+        pre.append({"period_s": period, "calibration_span_s": float(t_cal[-1] - t_cal[0]),
+                    "sgp4_side_over_analytic": side / (rate * float(t_cal[-1] - t_cal[0])),
                     "sgp4_rate_lib_over_analytic": float(lib[1] - lib[0]) / 30.0 / rate})
         bstar = float(rows_in[i]["bstar_per_earth_radii"])
         jobs.append((st.trajectory, tr, exact.trajectory, bstar, am_fwd, period))

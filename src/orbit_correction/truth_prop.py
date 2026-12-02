@@ -104,7 +104,9 @@ by a factor computed in the worker from the fitted start's SGP4 samples
 (:class:`Sgp4FitSamples`, all at or before the epoch) and truth's own atmosphere, so
 that truth's drag-induced decay of the semimajor axis over the last revolution before
 the epoch equals SGP4's own mean semimajor-axis decay over that revolution
-(:func:`calibrate_area_to_mass`). B* is fitted through SGP4's own analytic theory, so
+(:func:`calibrate_area_to_mass`). The revolution is exactly one SGP4 mean-motion period:
+the 60 s samples plus SGP4's state at its start (:func:`calibration_span_states`). B* is
+fitted through SGP4's own analytic theory, so
 SGP4's own decay is what the element set is evidence for. The fit and the forward run
 then fly the calibrated A/m, and NRLMSISE-00 driven by the space-weather copy sets how
 drag changes from there.
@@ -183,8 +185,9 @@ CALIBRATED_AREA_TO_MASS_RULES = (DENSITY_RATIO_AREA_TO_MASS_RULE,
                                  DECAY_MATCH_REV_AREA_TO_MASS_RULE)
 #: Rules accepted in ``[truth.drag] area_to_mass_rule``.
 AREA_TO_MASS_RULES = (BSTAR_AREA_TO_MASS_RULE, *CALIBRATED_AREA_TO_MASS_RULES)
-#: The decay span that means one SGP4 mean-motion period ending at the epoch (the
-#: samples rule A uses), rather than a fixed number of seconds.
+#: The decay span that means one SGP4 mean-motion period ending at the epoch, rather
+#: than a fixed number of seconds: exactly one period, the samples rule A uses plus
+#: SGP4's state at the period's start (:func:`calibration_span_states`).
 DECAY_SPAN_REVOLUTION = "revolution"
 #: SGP4's Earth radius (WGS-72, km): the unit of B* and of SGP4's density model.
 SGP4_EARTH_RADIUS_KM = 6378.135
@@ -732,7 +735,13 @@ def fit_samples_from_elsets(elsets, cfg: TruthConfig):
     Under a calibrated area-to-mass rule each usable result's trajectory is an
     :class:`Sgp4FitSamples` instead: the same states, plus SGP4's mean semimajor axis
     at each sample time and its perigee height, which the calibration needs and the
-    worker can't compute without the element set. Under the B* rule nothing changes.
+    worker can't compute without the element set. Under ``bstar_decay_match_rev`` it
+    also carries SGP4's state and mean semimajor axis at the start of its span, exactly
+    one period before the epoch (:func:`calibration_span_s`): one more SGP4 evaluation,
+    kept apart from the samples, so the states the fit sees are the same under every
+    rule (none if the period is longer than the fit span, which the calibration then
+    refuses). Under the B* rule nothing changes. If SGP4 fails at that one extra time,
+    the result carries that call's status and no trajectory.
     """
     import dataclasses as _dc
 
@@ -741,8 +750,9 @@ def fit_samples_from_elsets(elsets, cfg: TruthConfig):
     results = propagate_sgp4_from_epoch(elsets, fit_sample_offsets_s(cfg))
     if cfg.area_to_mass_rule == BSTAR_AREA_TO_MASS_RULE or cfg.atmosphere == "none":
         return results
+    exact_span = cfg.area_to_mass_rule == DECAY_MATCH_REV_AREA_TO_MASS_RULE
     out = []
-    for res, sat in zip(results, satrecs_from_elsets(elsets), strict=True):
+    for i, (res, sat) in enumerate(zip(results, satrecs_from_elsets(elsets), strict=True)):
         tr = res.trajectory
         if tr is None or not res.status.ok:
             out.append(res)
@@ -753,6 +763,17 @@ def fit_samples_from_elsets(elsets, cfg: TruthConfig):
             sgp4_mean_sma_km=sgp4_mean_sma_km(sat, tr.t_tt_s - res.epoch_tt_s),
             sgp4_perigee_alt_km=float(sat.altp) * SGP4_EARTH_RADIUS_KM,
         )
+        # the period from SGP4's mean a at the epoch, as calibration_span_s computes it
+        off = np.array([-calibration_span_s(samples, cfg)]) if exact_span else None
+        # a period longer than the fit span gets no start state: the calibration's coverage
+        # check then refuses the window in the worker, as for any span the samples miss
+        if off is not None and off[0] >= tr.t_tt_s[0] - res.epoch_tt_s - 1.0e-6:
+            start = propagate_sgp4_from_epoch(elsets.slice(i, 1), off)[0]
+            if start.trajectory is None or not start.status.ok:
+                out.append(_dc.replace(res, trajectory=None, status=start.status))
+                continue
+            samples = _dc.replace(samples, span_start=start.trajectory,
+                                  span_start_mean_sma_km=float(sgp4_mean_sma_km(sat, off)[0]))
         out.append(_dc.replace(res, trajectory=samples))
     return out
 
@@ -848,10 +869,19 @@ class Sgp4FitSamples(Trajectory):
             (:func:`sgp4_mean_sma_km`), km.
         sgp4_perigee_alt_km: SGP4's perigee height above its spherical Earth, from the
             mean elements at the epoch (sets the density model's s), km.
+        span_start: ``bstar_decay_match_rev`` only: SGP4's state (one state, GCRF) at
+            the start of the calibration span, exactly one period before the epoch,
+            usually between two samples. Kept apart from the samples, which the fit
+            reads; only the calibration reads it (:func:`calibration_span_states`).
+            None otherwise.
+        span_start_mean_sma_km: SGP4's mean semimajor axis at ``span_start``'s time, km;
+            given with ``span_start`` and only with it.
     """
 
     sgp4_mean_sma_km: np.ndarray | None = None
     sgp4_perigee_alt_km: float | None = None
+    span_start: Trajectory | None = None
+    span_start_mean_sma_km: float | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -864,6 +894,19 @@ class Sgp4FitSamples(Trajectory):
         if p is None or not math.isfinite(float(p)):
             raise ValueError("sgp4_perigee_alt_km must be finite")
         object.__setattr__(self, "sgp4_perigee_alt_km", float(p))
+        st, st_am = self.span_start, self.span_start_mean_sma_km
+        if (st is None) != (st_am is None):
+            raise ValueError("span_start and span_start_mean_sma_km come together")
+        if st is not None:
+            if not isinstance(st, Trajectory) or len(st) != 1 or st.norad_id != self.norad_id:
+                raise ValueError("span_start must be one state of the same object")
+            # a microsecond of slack: a span equal to the sampled one (a period that is a
+            # multiple of the step) may start a round-off before the first sample
+            if not self.t_tt_s[0] - 1.0e-6 <= float(st.t_tt_s[0]) < self.t_tt_s[-1]:
+                raise ValueError("span_start must lie within the samples, before the last")
+            if not (math.isfinite(float(st_am)) and float(st_am) > 0):
+                raise ValueError("span_start_mean_sma_km must be positive and finite")
+            object.__setattr__(self, "span_start_mean_sma_km", float(st_am))
 
 
 # --------------------------------------------------------------------------------------
@@ -1134,10 +1177,11 @@ class AreaToMassCalibration:
         area_to_mass_bstar_m2_per_kg: the B*-derived A/m it scales.
         area_to_mass_m2_per_kg: the calibrated A/m, ``factor`` times the above.
         factor: k.
-        span_s: length of the sample span used, ending at the epoch: one revolution
-            cut to whole sample steps for the density ratio and the one-revolution
-            decay match, the decay span for the fixed-span decay match.
-        n_samples: SGP4 states used.
+        span_s: length of the span used, ending at the epoch: exactly one revolution
+            for the one-revolution decay match (the samples plus SGP4's state at the
+            span's start), one revolution cut to whole sample steps for the density
+            ratio, the decay span for the fixed-span decay match.
+        n_samples: SGP4 states used (with the span's start state, if one was added).
         sgp4_side, truth_side: the two quantities whose ratio is k: the drag-power
             integrals (kg/s^2) for the density ratio, the semimajor-axis decays (km,
             truth's at the B* A/m) for both decay matches.
@@ -1179,10 +1223,12 @@ def calibration_span_samples(
 
     Keeps the samples in ``[t0 - span, t0]`` (:func:`calibration_span_s`). They are
     ``fit_step_s`` apart and end at the epoch, so the kept samples start up to one step
-    after ``t0 - span``: the span is cut to whole steps (for one revolution, up to 60 s
-    short at the configured step). Anything shorter is refused: samples that start later
-    than one step after ``t0 - span`` (a fit span shorter than the calibration span, for
-    example one shorter than the orbit's period) or a gap wider than one step would
+    after ``t0 - span``. The density ratio calibrates on these, the span cut to whole
+    steps (for one revolution, up to 60 s short at the configured step);
+    ``bstar_decay_match_rev`` adds SGP4's state at ``t0 - span`` before them
+    (:func:`calibration_span_states`). Anything shorter is refused: samples that start
+    later than one step after ``t0 - span`` (a fit span shorter than the calibration span,
+    for example one shorter than the orbit's period) or a gap wider than one step would
     calibrate on part of the span without saying so.
 
     Returns:
@@ -1212,6 +1258,54 @@ def calibration_span_samples(
     return t, keep, span
 
 
+def calibration_span_states(
+    t0_tt_s: float, samples: Sgp4FitSamples, cfg: TruthConfig
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """The SGP4 states a calibration integrates over, from ``t0 - span`` to ``t0`` (no JVM).
+
+    The kept samples of :func:`calibration_span_samples` (its coverage check included).
+    Under ``bstar_decay_match_rev`` the span is exactly one period: SGP4's state and mean
+    semimajor axis at ``t0 - span`` (``samples.span_start``, which
+    :func:`fit_samples_from_elsets` adds under this rule) come first, so the partial first
+    interval, up to one step long and where perigee may fall, is integrated from SGP4's
+    own state at its start rather than left out. If the first kept sample already sits
+    at ``t0 - span`` (to a microsecond) nothing is added. Every state is at or before the
+    epoch. The other rules get the kept samples as they are.
+
+    Returns:
+        ``(t, r_km, v_km_s, sgp4_mean_sma_km, span)``: times (TT s), GCRF states, SGP4's
+        mean semimajor axis at each time, and the span (s).
+
+    Raises:
+        ValueError: as :func:`calibration_span_samples`; and under
+            ``bstar_decay_match_rev``, samples without the span's start state, or with
+            one that is not at ``t0 - span``.
+    """
+    t, keep, span = calibration_span_samples(t0_tt_s, samples, cfg)
+    r = samples.r_gcrf_km[keep]
+    v = samples.v_gcrf_km_s[keep]
+    am = samples.sgp4_mean_sma_km[keep]
+    if cfg.area_to_mass_rule != DECAY_MATCH_REV_AREA_TO_MASS_RULE:
+        return t, r, v, am, span
+    st = samples.span_start
+    if st is None:
+        raise ValueError(
+            f"{cfg.area_to_mass_rule}: the samples carry no SGP4 state at the span's start, "
+            "one period before the epoch (fit_samples_from_elsets under this rule adds it)")
+    t_start = t0_tt_s - span
+    tol = 1.0e-6
+    if abs(float(st.t_tt_s[0]) - t_start) > tol:
+        raise ValueError(
+            f"{cfg.area_to_mass_rule}: the span's start state is at "
+            f"{float(st.t_tt_s[0]) - t0_tt_s:+.6f} s from the epoch, the span starts at "
+            f"{-span:+.6f} s")
+    if float(t[0]) <= t_start + tol:
+        return t, r, v, am, span
+    return (np.concatenate([[t_start], t]), np.vstack([st.r_gcrf_km, r]),
+            np.vstack([st.v_gcrf_km_s, v]),
+            np.concatenate([[samples.span_start_mean_sma_km], am]), span)
+
+
 def calibrate_area_to_mass(
     initial: Trajectory,
     samples: Sgp4FitSamples,
@@ -1223,12 +1317,13 @@ def calibrate_area_to_mass(
 
     Evaluates truth's atmosphere (NRLMSISE-00 with the run's space-weather copy, the
     configured switches, Orekit's co-rotating atmosphere velocity) along the SGP4
-    samples of the calibration span (:func:`calibration_span_samples`), then
+    states of the calibration span (:func:`calibration_span_states`), then
     :func:`density_ratio_factor` (``bstar_density_ratio``, over the last revolution
-    before the epoch) or :func:`decay_match_factor` (``bstar_decay_match_rev``, over the
-    same last revolution; ``bstar_decay_match``, over ``decay_span_s``, default the
-    whole fit span). Only samples at or before the epoch exist (:func:`_check_fit_samples`
-    refuses later ones), so nothing after the start enters.
+    before the epoch cut to whole sample steps) or :func:`decay_match_factor`
+    (``bstar_decay_match_rev``, over exactly the last revolution, starting from SGP4's
+    state one period before the epoch; ``bstar_decay_match``, over ``decay_span_s``,
+    default the whole fit span). Only samples at or before the epoch exist
+    (:func:`_check_fit_samples` refuses later ones), so nothing after the start enters.
 
     Raises:
         ValueError: for the B* rule, samples that don't cover the calibration span, a
@@ -1246,7 +1341,7 @@ def calibrate_area_to_mass(
     wall0 = time.perf_counter()
     t0 = float(initial.t_tt_s[0])
     # checked before Orekit is touched: the samples must cover the whole span
-    t, keep, _ = calibration_span_samples(t0, samples, cfg)
+    t, r_km, v_km_s, am_km, _ = calibration_span_states(t0, samples, cfg)
     a2m_ref = area_to_mass_from_bstar(float(bstar_per_er), cfg)
     ctx = _context(cfg)
     from org.hipparchus.geometry.euclidean.threed import Vector3D
@@ -1255,8 +1350,8 @@ def calibrate_area_to_mass(
     if isinstance(space_weather, SpaceWeatherCopy):
         # propagate_truth checks the whole run; a direct call is checked here
         space_weather.check_window(float(t[0]), t0)
-    r = samples.r_gcrf_km[keep] * 1000.0
-    v = samples.v_gcrf_km_s[keep] * 1000.0
+    r = r_km * 1000.0
+    v = v_km_s * 1000.0
     rho = np.empty(t.size)
     vatm = np.empty((t.size, 3))
     for j in range(t.size):
@@ -1270,9 +1365,8 @@ def calibrate_area_to_mass(
             t, r, v, rho, vatm, samples.sgp4_perigee_alt_km, cfg)
     else:
         # both decay matches: the fixed span and the one-revolution rule differ only in
-        # which samples were kept above
-        k, s_side, t_side = decay_match_factor(
-            t, r, v, rho, vatm, samples.sgp4_mean_sma_km[keep], a2m_ref, ctx.mu, cfg)
+        # which states calibration_span_states gave
+        k, s_side, t_side = decay_match_factor(t, r, v, rho, vatm, am_km, a2m_ref, ctx.mu, cfg)
         rho_s = sgp4_density_kg_m3(np.linalg.norm(r, axis=1) / 1000.0,
                                    samples.sgp4_perigee_alt_km, cfg)
         plain = _trapezoid(rho_s, t) / _trapezoid(rho, t)
@@ -2135,6 +2229,7 @@ __all__ = [
     "calibrate_area_to_mass",
     "calibration_span_s",
     "calibration_span_samples",
+    "calibration_span_states",
     "decay_match_factor",
     "density_ratio_factor",
     "sgp4_density_kg_m3",
