@@ -75,7 +75,8 @@ EXACT_SAMPLES = 721
 #: The decay check's output step and length.
 DECAY_STEP_S = 60.0
 DECAY_HORIZON_S = DAY
-#: Target horizons reported.
+#: Target horizons reported: the grid horizons nearest these (the grid's nearest to 1 day
+#: is 85,584 s).
 TARGET_HORIZONS_D = (1.0, 7.0)
 MU_TRUTH_M3_S2 = 3.986004415e14  # EIGEN-6S GM: osculating a of truth states
 
@@ -290,6 +291,7 @@ def summarize(rows: list[dict], decay: bool, targets: bool) -> dict:
             for n in RULE_FILES:
                 d[f"abs_t_km_{n}"] = grouped(rows, f"abs_t_{h:g}d_{n}")
             d["abs_t_change_km"] = grouped(rows, f"abs_dt_{h:g}d")
+            d["abs_t_new_minus_abs_t_a_km"] = grouped(rows, f"signed_dt_{h:g}d")
             d["abs_t_change_over_abs_t_rule_a"] = grouped(rows, f"rel_dt_{h:g}d")
             s["targets"][f"{h:g}d"] = d
     return s
@@ -345,6 +347,8 @@ def markdown(s: dict, info: dict) -> list[str]:
                                 ("p5", "median", "p95", "max"))
             out += md_table(f"| |T|_new - |T|_A | at {h} (km)", d["abs_t_change_km"],
                             ("median", "p95", "max"))
+            out += md_table(f"|T|_new - |T|_A at {h} (km, signed)",
+                            d["abs_t_new_minus_abs_t_a_km"], ("p5", "median", "p95"))
             out += md_table(f"| |T|_new - |T|_A | / |T|_A at {h}",
                             d["abs_t_change_over_abs_t_rule_a"], ("median", "p95", "max"))
     if info.get("reproduction"):
@@ -472,11 +476,13 @@ def main(argv=None) -> int:
         for h in TARGET_HORIZONS_D:
             vals = {}
             for n in RULE_FILES:
-                x = tgt.get(n, {}).get(key, {}).get(h * DAY)
+                by_dt = tgt.get(n, {}).get(key, {})
+                x = by_dt[min(by_dt, key=lambda d: abs(d - h * DAY))] if by_dt else None
                 vals[n] = None if x is None else abs(float(x[1]))
                 row[f"abs_t_{h:g}d_{n}"] = vals[n]
             both = vals["rule_a"] is not None and vals["decay_rev"] is not None
             row[f"abs_dt_{h:g}d"] = abs(vals["decay_rev"] - vals["rule_a"]) if both else None
+            row[f"signed_dt_{h:g}d"] = vals["decay_rev"] - vals["rule_a"] if both else None
             row[f"rel_dt_{h:g}d"] = (row[f"abs_dt_{h:g}d"] / vals["rule_a"]
                                      if both and vals["rule_a"] > 0 else None)
         out_rows.append(row)
