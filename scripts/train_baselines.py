@@ -99,16 +99,20 @@ def report_sections(rows: list[dict], models: list[str]) -> list[str]:
     return out
 
 
-def ratio_section(data: D.ResidualData, preds: dict[str, dict[str, object]],
+def ratio_section(data: D.ResidualData, preds: dict[str, dict[str, list]],
                   pairs: list[tuple[str, str]], *, n_boot: int, boot_seed: int) -> list[str]:
-    """Paired ratios of median norm (B over A) on the same object resamples, by band."""
+    """Paired ratios of median norm (B over A) on the same object resamples, by band.
+
+    ``preds[model][set]`` is a list of (W, H, 3) predictions, one per seed (seed means
+    are compared).
+    """
     out = ["### Paired ratio of median norm, model B over model A (below 1: B better)", "",
            "| set | A | B | stratum | horizon | A | B | ratio [95%] |",
            "|---|---|---|---|---|---|---|---|"]
     for s in SETS:
         es = E.EvalSet.from_data(data, s)
         for ma, mb in pairs:
-            for r in E.compare(es, [preds[ma][s]], [preds[mb][s]], n_boot=n_boot,
+            for r in E.compare(es, preds[ma][s], preds[mb][s], n_boot=n_boot,
                                seed=boot_seed):
                 out.append(f"| {s} | {ma} | {mb} | {r['stratum']} | {r['horizon']} | "
                            f"{E._fmt(r['a'])} | {E._fmt(r['b'])} | {r['ratio']:.3f} "
@@ -148,7 +152,7 @@ def main() -> None:
     for name, model in models.items():
         rows, preds = score(data, model, name, n_boot=a.n_boot, boot_seed=a.boot_seed)
         all_rows += rows
-        all_preds[name] = preds
+        all_preds[name] = {s: [preds[s]] for s in SETS}
         E.write_run(a.out / name, {
             "experiment": a.out.name, "run": name, "model": name,
             "created_utc": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),

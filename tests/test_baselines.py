@@ -176,7 +176,7 @@ def test_mlp_training_script_runs_without_the_jvm(tmp_path, run):
     assert (out / "report.md").is_file()
     report = (out / "report.md").read_text()
     for name in ("mlp_asinh_clip_global", "mlp_asinh_clip_band_horizon", "sgp4_bstar0",
-                 "Clip comparison, mlp_asinh"):
+                 "Clip comparison, mlp_asinh", "| sgp4_bstar0 | mlp_asinh_clip_global |"):
         assert name in report
     # rescoring from the saved predictions gives the same tables, without training
     before = (out / "summary.json").read_text()

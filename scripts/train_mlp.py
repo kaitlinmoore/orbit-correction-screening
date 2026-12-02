@@ -181,14 +181,16 @@ def clip_variants(d: D.ResidualData, pred: np.ndarray, clips: dict[str, D.Target
 
 
 def pooled_rows(data: D.ResidualData, runs: dict[str, tuple[D.ResidualData, list[str]]],
-                out: Path, *, n_boot: int, boot_seed: int) -> list[dict]:
+                out: Path, *, n_boot: int, boot_seed: int
+                ) -> tuple[list[dict], dict[str, dict[str, list[np.ndarray]]]]:
     """Score each model from its runs' saved predictions, seeds pooled, raw and clipped.
 
     ``runs`` maps a model label to (its train windows, its run names, one per seed).
     Each label is scored as is and as ``<label>_clip_<granularity>`` for every clip
-    granularity, each run's clip fitted on its own fitting part.
+    granularity, each run's clip fitted on its own fitting part. Also returns the
+    predictions scored, by model and set (one array per seed).
     """
-    rows = []
+    rows, scored = [], {}
     for label, (train, names) in runs.items():
         preds = [load_predictions(out, n) for n in names]
         clips = [fit_clips(recorded_fit_part(train, out, n)) for n in names]
@@ -197,9 +199,11 @@ def pooled_rows(data: D.ResidualData, runs: dict[str, tuple[D.ResidualData, list
             d = data.only(s)
             per_seed = [clip_variants(d, p[s], c) for p, c in zip(preds, clips, strict=True)]
             for variant in VARIANTS:
-                rows += E.evaluate(es, [v[variant] for v in per_seed], model=f"{label}{variant}",
-                                   n_boot=n_boot, seed=boot_seed)
-    return rows
+                got = [v[variant] for v in per_seed]
+                scored.setdefault(f"{label}{variant}", {})[s] = got
+                rows += E.evaluate(es, got, model=f"{label}{variant}", n_boot=n_boot,
+                                   seed=boot_seed)
+    return rows, scored
 
 
 #: The horizons and statistics of the clip comparison.
@@ -253,11 +257,15 @@ def main() -> None:
         for scaling in a.scalings:
             run_scaling(data, train, scaling, a.seeds, cfg, a.out, device=a.device,
                         n_boot=a.n_boot, boot_seed=a.boot_seed, software=software)
-    rows = []
+    rows, scored = [], {}
     for name, model in TB.baseline_models(train).items():
-        rows += TB.score(data, model, name, n_boot=a.n_boot, boot_seed=a.boot_seed)[0]
+        got_rows, got = TB.score(data, model, name, n_boot=a.n_boot, boot_seed=a.boot_seed)
+        rows += got_rows
+        scored[name] = {s: [got[s]] for s in TB.SETS}
     runs = {f"mlp_{s}": (train, [f"{s}_seed{k}" for k in a.seeds]) for s in a.scalings}
-    rows += pooled_rows(data, runs, a.out, n_boot=a.n_boot, boot_seed=a.boot_seed)
+    got_rows, got = pooled_rows(data, runs, a.out, n_boot=a.n_boot, boot_seed=a.boot_seed)
+    rows += got_rows
+    scored.update(got)
     (a.out / "summary.json").write_text(json.dumps(rows))
     first = f"{a.scalings[0]}_seed{a.seeds[0]}"
     cfg_rec = recorded_config(a.out, first)  # as trained, also when only rescoring
@@ -276,6 +284,9 @@ def main() -> None:
     lines += TB.report_sections(rows, models)
     for s in a.scalings:
         lines += clip_sections(rows, f"mlp_{s}")
+    lines += TB.ratio_section(data, scored, [("sgp4_bstar0", f"mlp_{s}_clip_{D.DEFAULT_CLIP}")
+                                             for s in a.scalings],
+                              n_boot=a.n_boot, boot_seed=a.boot_seed)
     (a.out / "report.md").write_text("\n".join(lines))
     print(f"wrote {a.out / 'report.md'}")
 
