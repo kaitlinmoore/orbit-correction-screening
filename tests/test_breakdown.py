@@ -8,7 +8,9 @@ so every expected value is known independently of the code under test.
 """
 
 import dataclasses
+import hashlib
 import importlib
+import json
 import sys
 
 import numpy as np
@@ -62,15 +64,33 @@ def test_variant_differs_from_bstar_truth_only_where_named(name):
 
 
 def test_bstar_variant_is_truth_with_the_bstar_rule():
-    # the comparison rule: config/truth.toml with only the area-to-mass rule changed
-    assert _changed(truth_prop.CONFIG_PATH, "drag_bstar") == {"area_to_mass_rule": "bstar"}
-    assert truth_prop.load_truth_config().area_to_mass_rule == "bstar_density_ratio"
+    # the comparison rule: config/truth.toml with only the area-to-mass rule changed (the
+    # decay span is the configured rule's own setting, which the B* rule ignores)
+    assert _changed(truth_prop.CONFIG_PATH, "drag_bstar") == {
+        "area_to_mass_rule": "bstar", "decay_span_s": None}
+    assert truth_prop.load_truth_config().area_to_mass_rule == "bstar_decay_match_rev"
 
 
-def test_density_ratio_variant_is_the_configured_truth():
-    # config/truth.toml adopted the density-ratio rule (2026-11-29); the variant file the
-    # measurement runs used now parses to the configured truth
-    assert _changed(truth_prop.CONFIG_PATH, "drag_density_ratio") == {}
+def test_density_ratio_variant_is_rule_a_beside_the_configured_truth():
+    # config/truth.toml used the density-ratio rule from 2026-11-29 to 2026-12-01; since
+    # then it differs from that variant in the rule and its span only
+    assert _changed(truth_prop.CONFIG_PATH, "drag_density_ratio") == {
+        "area_to_mass_rule": "bstar_density_ratio", "decay_span_s": None}
+
+
+#: truth_settings_sha256 of the calibrated-drag measurement runs (their run plans,
+#: 2026-11-29): the variant files still parse to exactly those settings.
+RUN_TRUTH_SETTINGS_SHA256 = {
+    "drag_density_ratio": "9e536bd563cfe765093cd6a42e73c55032e393b911111a8e71b1299350a7f98e",
+    "drag_decay_match": "d63cffb87034451d4315ff9c479a44923b88dffcd7d24f943ba3535cfd8939f2",
+}
+
+
+@pytest.mark.parametrize("name", sorted(RUN_TRUTH_SETTINGS_SHA256))
+def test_calibrated_variants_reproduce_their_runs_settings(name):
+    cfg = truth_prop.load_truth_config(VARIANTS / f"{name}.toml")
+    text = json.dumps(dataclasses.asdict(cfg), sort_keys=True)
+    assert hashlib.sha256(text.encode()).hexdigest() == RUN_TRUTH_SETTINGS_SHA256[name]
 
 
 def test_breakdown_variants_name_the_bstar_rule():

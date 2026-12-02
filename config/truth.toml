@@ -9,10 +9,11 @@
 # local solar time and switch 9, maximum step, start rule, re-entry) were decided by
 # Kaitlin on 2026-11-23 after review; the start rule was changed by her on 2026-11-25
 # (see [truth.start]). The area-to-mass rule changed on 2026-11-29 (see
-# area_to_mass_rule in [truth.drag]): A/m from B* is now calibrated at the epoch.
+# area_to_mass_rule in [truth.drag]): A/m from B* is now calibrated at the epoch. Its
+# calibration changed on 2026-12-01 to match SGP4's own decay over the last revolution.
 
 [truth]
-status = "exploratory 2026-11-23 (truth settings decided 2026-11-23; start rule changed 2026-11-25; area-to-mass rule changed 2026-11-29)"
+status = "exploratory 2026-11-23 (truth settings decided 2026-11-23; start rule changed 2026-11-25; area-to-mass rule changed 2026-11-29 and 2026-12-01)"
 
 [truth.data]
 # orekit-data bundle (EOP, leap seconds, EIGEN-6S, DE-440). Must match the commit
@@ -36,25 +37,34 @@ zonal_order = 0
 [truth.drag]
 # "NRLMSISE-00" or "none" (none exists for tests that isolate gravity).
 atmosphere = "NRLMSISE-00"
-# Area-to-mass rule. Since 2026-11-29: "bstar_density_ratio", replacing "bstar"
-# (A/m from B* alone, below). The B*-derived A/m is scaled by k, the ratio of
-# orbit-averaged drag power over the last revolution before the epoch, SGP4's density
-# model ([truth.drag.calibration], no atmospheric rotation) against NRLMSISE-00 with the
-# co-rotating atmosphere, both along SGP4's states and with the run's space weather
-# (truth_prop.density_ratio_factor). Only SGP4 states at or before the epoch are used;
-# it needs the fitted start. From there NRLMSISE-00 and the space weather drive drag.
-# Evidence (scripts/dragcal_analysis.py, the breakdown's 600 train-role windows): under
-# "bstar" truth's drag displacement is about 0 of SGP4's own above 400 km (SGP4 with
-# B* = 0 beats SGP4 in 69-98% of windows from 1 day); calibrated it is 0.96-1.02 of it in
-# every band, the 7-day median |T| is 8-13x smaller below 1,200 km, and what is left
-# tracks the change in space weather during the window. The density ratio was chosen
-# over the decay match (same target, k ratio 0.99-1.01 median) as simpler and slightly
-# closer at 1 day. Calibrated A/m above the flag thresholds in config/generation.toml
-# ([generation.flags]) is flagged in the generation log, never capped or dropped.
-# Kept for comparison: "bstar" (config/truth_variants/drag_bstar.toml) and
-# "bstar_decay_match" (config/truth_variants/drag_decay_match.toml). A file that names
-# no rule is "bstar". Epoch-state start rules need "bstar".
-area_to_mass_rule = "bstar_density_ratio"
+# Area-to-mass rule. Since 2026-12-01: "bstar_decay_match_rev", replacing
+# "bstar_density_ratio" (2026-11-29 to 2026-12-01), which replaced "bstar" (A/m from B*
+# alone, below). The B*-derived A/m is scaled by k = SGP4's mean semimajor-axis decay
+# over the last revolution before the epoch (the sgp4 library's mean elements, Satrec.am)
+# over truth's drag-induced decay over the same revolution at the B*-derived A/m (Gauss's
+# equation, 2 a^2 / mu (v . a_drag), with NRLMSISE-00, the co-rotating atmosphere and
+# the run's space weather, along SGP4's states; truth_prop.decay_match_factor). The span
+# is one SGP4 mean-motion period ending at the epoch, cut to whole 60 s samples
+# ([truth.drag.calibration] decay_span = "revolution"). Only SGP4 states and mean
+# elements at or before the epoch are used; it needs the fitted start. From there
+# NRLMSISE-00 and the space weather drive drag.
+# Why the change: B* is fitted through SGP4's own analytic theory, so the decay the
+# element set is evidence for is SGP4's own mean decay. "bstar_density_ratio" matched
+# SGP4's power-law density along SGP4's osculating states instead, which is not SGP4's
+# decay rate for eccentric orbits: the two factors differ by up to about +-10% at
+# e >= 0.02 in the lowest band (within about 1% for e < 0.001).
+# Evidence for calibrating at all (scripts/dragcal_analysis.py, the breakdown's 600
+# train-role windows, 2026-11-29): under "bstar" truth's drag displacement is about 0 of
+# SGP4's own above 400 km (SGP4 with B* = 0 beats SGP4 in 69-98% of windows from 1 day);
+# calibrated it is 0.96-1.02 of it in every band, the 7-day median |T| is 8-13x smaller
+# below 1,200 km, and what is left tracks the change in space weather during the window.
+# Calibrated A/m above the flag thresholds in config/generation.toml ([generation.flags])
+# is flagged in the generation log, never capped or dropped.
+# Kept for comparison: "bstar_density_ratio" (config/truth_variants/drag_density_ratio.toml),
+# "bstar" (config/truth_variants/drag_bstar.toml) and "bstar_decay_match", the decay
+# match over a fixed 0.25-day span (config/truth_variants/drag_decay_match.toml). A file
+# that names no rule is "bstar". Epoch-state start rules need "bstar".
+area_to_mass_rule = "bstar_decay_match_rev"
 cd = 2.2
 # Standard SGP4 B* relation, B* = (Cd * A/m) * rho0 / 2, so A/m = 2 B* / (Cd rho0): the
 # A/m the calibration scales (and the whole A/m under "bstar").
@@ -92,6 +102,11 @@ msis_ap_switch = -1
 # lower perigees get SGP4's adjustment (truth_prop.sgp4_density_s_km).
 sgp4_density_q0_km = 120.0
 sgp4_density_s_km = 78.0
+# Span of the decay match: "revolution" (one SGP4 mean-motion period ending at the
+# epoch, from SGP4's mean semimajor axis at the epoch), or decay_span_days = <days> for
+# a fixed span (rule "bstar_decay_match" only). "bstar_decay_match_rev" takes only
+# "revolution".
+decay_span = "revolution"
 
 [truth.earth]
 # Earth orientation and the Earth-fixed frame for gravity, drag and altitude.

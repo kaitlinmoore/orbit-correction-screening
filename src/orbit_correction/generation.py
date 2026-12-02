@@ -1578,7 +1578,7 @@ def run_chunk(windows, k: int, out_dir: Path, settings: RunSettings, dt_s, resid
             **_du_fields(res.table, sgp4[i]),
             **_area_to_mass_fields(truth, truth_cfg),
             flags=_flags(truth, settings.fit_rms_flag_m, settings.area_flags,
-                         row["object_type"]),
+                         row["object_type"], truth_cfg),
             rows_s=time.perf_counter() - tw,
             n_rows=res.n_rows, chunk=k, chunk_file=parquet.name,
         )
@@ -1669,18 +1669,32 @@ def _du_fields(table, sgp4) -> dict:
 def _area_to_mass_fields(truth, truth_cfg) -> dict:
     """The A/m truth flew and, under a calibrated rule, its calibration, for the log.
 
-    ``area_to_mass_rule`` is the run's rule; ``area_to_mass_m2_per_kg`` the A/m truth
-    used (the calibrated value under a calibrated rule; None without truth, without
-    drag, or when the job failed before it was set); ``area_to_mass_factor`` the
-    calibration factor k (None under the B* rule) and ``area_to_mass_calibration`` the
-    whole :class:`~orbit_correction.truth_prop.AreaToMassCalibration` record as a dict.
+    ``area_to_mass_rule`` is the run's rule; ``area_to_mass_calibrated`` says whether a
+    calibration was made: True with a calibration record, False under a calibrated rule
+    without one (the window was dropped before the calibration, for example a start
+    below the re-entry altitude, or its job failed), None under the B* rule or without
+    a truth job. ``area_to_mass_m2_per_kg`` is the A/m truth flew (the calibrated value
+    under a calibrated rule); None without truth, without drag, when the job failed
+    before it was set, and whenever ``area_to_mass_calibrated`` is False, so an
+    uncalibrated B* value is never logged under a calibrated rule's name.
+    ``area_to_mass_factor`` is the calibration factor k and ``area_to_mass_calibration``
+    the whole :class:`~orbit_correction.truth_prop.AreaToMassCalibration` record as a
+    dict (both None without a calibration).
     """
     import dataclasses
 
+    from orbit_correction.truth_prop import BSTAR_AREA_TO_MASS_RULE
+
     cal = None if truth is None else getattr(truth, "area_to_mass_calibration", None)
     a2m = None if truth is None else getattr(truth, "area_to_mass_m2_per_kg", None)
+    calibrated = None
+    if truth is not None and truth_cfg.area_to_mass_rule != BSTAR_AREA_TO_MASS_RULE:
+        calibrated = cal is not None
+        if not calibrated:
+            a2m = None
     return {
         "area_to_mass_rule": truth_cfg.area_to_mass_rule,
+        "area_to_mass_calibrated": calibrated,
         "area_to_mass_m2_per_kg": None if a2m is None else float(a2m),
         "area_to_mass_factor": None if cal is None else float(cal.factor),
         "area_to_mass_calibration": None if cal is None else dataclasses.asdict(cal),
@@ -1693,13 +1707,21 @@ LOG_FLAGS = ("fit_rms_above_threshold", "area_to_mass_above_threshold",
 
 
 def _flags(truth, fit_rms_flag_m: float, area_flags: AreaToMassFlags | None = None,
-           object_type: str | None = None) -> list[str]:
-    """Flags of a window's log record (information, never a drop; see :data:`LOG_FLAGS`)."""
+           object_type: str | None = None, truth_cfg=None) -> list[str]:
+    """Flags of a window's log record (information, never a drop; see :data:`LOG_FLAGS`).
+
+    With ``truth_cfg`` the area-to-mass flags read the A/m the log records
+    (:func:`_area_to_mass_fields`), so a window with no calibration under a calibrated
+    rule is not flagged on its uncalibrated value; without it, the truth result's A/m.
+    """
     fit = None if truth is None else getattr(truth, "start_fit", None)
     out = []
     if fit is not None and fit.rms_m is not None and fit.rms_m > fit_rms_flag_m:
         out.append("fit_rms_above_threshold")
-    a2m = None if truth is None else getattr(truth, "area_to_mass_m2_per_kg", None)
+    if truth_cfg is not None:
+        a2m = _area_to_mass_fields(truth, truth_cfg)["area_to_mass_m2_per_kg"]
+    else:
+        a2m = None if truth is None else getattr(truth, "area_to_mass_m2_per_kg", None)
     if area_flags is not None and a2m is not None:
         if a2m > area_flags.area_to_mass_flag_m2_per_kg:
             out.append("area_to_mass_above_threshold")

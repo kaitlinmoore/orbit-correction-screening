@@ -98,18 +98,25 @@ cross-check) name one of these rules explicitly.
 
 Area-to-mass rule
 -----------------
-``[truth.drag] area_to_mass_rule``. **Default since 2026-11-29:
-``"bstar_density_ratio"``** (chosen from the calibrated-drag measurement; see the
-changelog). It scales the A/m from B* (:func:`area_to_mass_from_bstar`) by a factor
-computed in the worker from the fitted start's SGP4 samples (:class:`Sgp4FitSamples`,
-all at or before the epoch) and truth's own atmosphere, so truth's drag over the last
-revolution before the epoch matches the drag the element set implies
-(:func:`calibrate_area_to_mass`). The fit and the forward run then fly the calibrated
-A/m, and NRLMSISE-00 driven by the space-weather copy sets how drag changes from there.
-``"bstar"``, A/m from B* alone, was the rule until then and is kept for comparison
-(``config/truth_variants/drag_bstar.toml``); a config file that names no rule (every
-file written before 2026-11-29) loads as ``"bstar"``, so saved configs keep their
-meaning. ``"bstar_decay_match"`` is the second calibration measured, kept as a variant.
+``[truth.drag] area_to_mass_rule``. **Default since 2026-12-01:
+``"bstar_decay_match_rev"``**. It scales the A/m from B* (:func:`area_to_mass_from_bstar`)
+by a factor computed in the worker from the fitted start's SGP4 samples
+(:class:`Sgp4FitSamples`, all at or before the epoch) and truth's own atmosphere, so
+that truth's drag-induced decay of the semimajor axis over the last revolution before
+the epoch equals SGP4's own mean semimajor-axis decay over that revolution
+(:func:`calibrate_area_to_mass`). B* is fitted through SGP4's own analytic theory, so
+SGP4's own decay is what the element set is evidence for. The fit and the forward run
+then fly the calibrated A/m, and NRLMSISE-00 driven by the space-weather copy sets how
+drag changes from there.
+``"bstar_density_ratio"`` (rule A: SGP4's power-law density along SGP4's osculating
+states against NRLMSISE-00 over the same revolution) was the default from 2026-11-29 to
+2026-12-01. It is not SGP4's own decay rate for eccentric orbits (they differ by up to
+about 10% at e >= 0.02 in the lowest band), and is kept for comparison
+(``config/truth_variants/drag_density_ratio.toml``). ``"bstar"``, A/m from B* alone,
+was the rule until 2026-11-29 and is kept too (``config/truth_variants/drag_bstar.toml``);
+a config file that names no rule (every file written before 2026-11-29) loads as
+``"bstar"``, so saved configs keep their meaning. ``"bstar_decay_match"`` is the decay
+match over a fixed span (0.25 days in its variant file), kept as a variant.
 A calibrated rule needs the fitted start; callers that start from one state with an
 epoch-state rule name ``"bstar"`` explicitly. An explicit ``area_to_mass_m2_per_kg`` is
 used as given under any rule.
@@ -160,13 +167,25 @@ FIT_STATUSES = ("converged", "not_converged", "diverged")
 #: A/m from B* through SGP4's reference density: the rule until 2026-11-29, kept for
 #: comparison, and what a config file that names no rule means.
 BSTAR_AREA_TO_MASS_RULE = "bstar"
-#: The configured area-to-mass rule since 2026-11-29 (module docstring).
+#: Rule A, the density ratio over the last revolution: the configured rule from
+#: 2026-11-29 to 2026-12-01, kept for comparison (``drag_density_ratio.toml``).
 DENSITY_RATIO_AREA_TO_MASS_RULE = "bstar_density_ratio"
+#: Rule B, the decay match over a fixed span (``decay_span_s``, default the fit span),
+#: kept for comparison (``drag_decay_match.toml``).
+DECAY_MATCH_AREA_TO_MASS_RULE = "bstar_decay_match"
+#: The decay match over the last revolution before the epoch: the configured rule since
+#: 2026-12-01 (module docstring).
+DECAY_MATCH_REV_AREA_TO_MASS_RULE = "bstar_decay_match_rev"
 #: Calibrations of the B*-derived A/m (:func:`calibrate_area_to_mass` and "Calibrated
-#: truth drag" in docs/methodology.md); the decay match is a truth variant only.
-CALIBRATED_AREA_TO_MASS_RULES = (DENSITY_RATIO_AREA_TO_MASS_RULE, "bstar_decay_match")
+#: truth drag" in docs/methodology.md).
+CALIBRATED_AREA_TO_MASS_RULES = (DENSITY_RATIO_AREA_TO_MASS_RULE,
+                                 DECAY_MATCH_AREA_TO_MASS_RULE,
+                                 DECAY_MATCH_REV_AREA_TO_MASS_RULE)
 #: Rules accepted in ``[truth.drag] area_to_mass_rule``.
 AREA_TO_MASS_RULES = (BSTAR_AREA_TO_MASS_RULE, *CALIBRATED_AREA_TO_MASS_RULES)
+#: The decay span that means one SGP4 mean-motion period ending at the epoch (the
+#: samples rule A uses), rather than a fixed number of seconds.
+DECAY_SPAN_REVOLUTION = "revolution"
 #: SGP4's Earth radius (WGS-72, km): the unit of B* and of SGP4's density model.
 SGP4_EARTH_RADIUS_KM = 6378.135
 
@@ -220,19 +239,22 @@ class TruthConfig:
     fit_tolerance_m: float = 1.0e-3
     fit_tolerance_m_s: float = 1.0e-6
     # Area-to-mass rule ([truth.drag] area_to_mass_rule). The configured default
-    # (2026-11-29), so a config built here without naming a rule is the configured
+    # (2026-12-01), so a config built here without naming a rule is the configured
     # truth. It needs the fitted start's SGP4 samples: a config with an epoch-state
     # start rule must name "bstar" (refused otherwise).
-    area_to_mass_rule: str = DENSITY_RATIO_AREA_TO_MASS_RULE
+    area_to_mass_rule: str = DECAY_MATCH_REV_AREA_TO_MASS_RULE
     # SGP4's density model, rho = rho0 ((q0 - s) / (r - s))^4 ([truth.drag.calibration]):
     # reference altitude q0 and the parameter s above SGP4's spherical Earth, km. s is
     # SGP4's value for perigees at or above 156 km; lower perigees get SGP4's own
     # adjustment (sgp4_density_s_km).
     sgp4_density_q0_km: float = 120.0
     sgp4_density_s_km: float = 78.0
-    # Decay match only: span before the epoch over which the decays are matched, s.
-    # None: the fit span.
-    decay_span_s: float | None = None
+    # Decay matches only: span before the epoch over which the decays are matched.
+    # Seconds, or DECAY_SPAN_REVOLUTION ("revolution": one SGP4 mean-motion period
+    # ending at the epoch). "bstar_decay_match" takes seconds (None: the fit span);
+    # "bstar_decay_match_rev" takes only "revolution" (None is set to it). Ignored by
+    # the other rules.
+    decay_span_s: float | str | None = None
 
     def __post_init__(self) -> None:
         if self.zonal_degree < 0 or self.zonal_degree == 1:
@@ -291,11 +313,32 @@ class TruthConfig:
                     f"area_to_mass_rule {self.area_to_mass_rule!r} needs the fitted start "
                     f"rule {FIT_START_RULE!r} (its SGP4 samples before the epoch)"
                 )
-        if self.decay_span_s is not None:
+        if self.area_to_mass_rule == DECAY_MATCH_REV_AREA_TO_MASS_RULE:
+            # one name per calibration: this rule's span is always one revolution, and the
+            # config records it (a config that leaves the span out gets it set here)
+            if self.decay_span_s is None:
+                object.__setattr__(self, "decay_span_s", DECAY_SPAN_REVOLUTION)
+            if self.decay_span_s != DECAY_SPAN_REVOLUTION:
+                raise ValueError(
+                    f"area_to_mass_rule {DECAY_MATCH_REV_AREA_TO_MASS_RULE!r} matches the decay "
+                    f"over one revolution: decay_span_s must be {DECAY_SPAN_REVOLUTION!r}, got "
+                    f"{self.decay_span_s!r}"
+                )
+        elif self.decay_span_s == DECAY_SPAN_REVOLUTION:
+            if self.area_to_mass_rule == DECAY_MATCH_AREA_TO_MASS_RULE:
+                raise ValueError(
+                    f"decay_span_s {DECAY_SPAN_REVOLUTION!r} under {self.area_to_mass_rule!r}: "
+                    f"the decay match over one revolution is the rule "
+                    f"{DECAY_MATCH_REV_AREA_TO_MASS_RULE!r}"
+                )
+        elif self.decay_span_s is not None:
             # The samples (and the space-weather copy the pipeline writes) cover the fit
             # span; a longer decay span would need both extended.
-            if not 0 < self.decay_span_s <= self.fit_span_s:
-                raise ValueError("decay_span_s must be positive and at most fit_span_s")
+            if isinstance(self.decay_span_s, str) or not 0 < self.decay_span_s <= self.fit_span_s:
+                raise ValueError(
+                    f"decay_span_s must be {DECAY_SPAN_REVOLUTION!r} or a number of seconds, "
+                    f"positive and at most fit_span_s; got {self.decay_span_s!r}"
+                )
 
 
 def load_truth_config(path: str | Path = CONFIG_PATH) -> TruthConfig:
@@ -322,8 +365,17 @@ def load_truth_config(path: str | Path = CONFIG_PATH) -> TruthConfig:
     for key in ("sgp4_density_q0_km", "sgp4_density_s_km"):
         if key in cal:
             fit[key] = float(cal[key])
+    # the decay span: a number of days, or decay_span = "revolution" (not both)
+    if "decay_span_days" in cal and "decay_span" in cal:
+        raise ValueError("[truth.drag.calibration] gives both decay_span_days and decay_span")
     if "decay_span_days" in cal:
         fit["decay_span_s"] = float(cal["decay_span_days"]) * _DAY_S
+    if "decay_span" in cal:
+        if cal["decay_span"] != DECAY_SPAN_REVOLUTION:
+            raise ValueError(f"[truth.drag.calibration] decay_span must be "
+                             f"{DECAY_SPAN_REVOLUTION!r} (or use decay_span_days), "
+                             f"got {cal['decay_span']!r}")
+        fit["decay_span_s"] = DECAY_SPAN_REVOLUTION
     return TruthConfig(
         status=t["status"],
         orekit_data_commit=t["data"]["orekit_data_commit"],
@@ -394,14 +446,18 @@ def area_to_mass_from_bstar(bstar_per_er: float, cfg: TruthConfig) -> float:
 #
 #   A/m = k * 2 B* / (Cd rho0)
 #
-# * "bstar_density_ratio" (variant A; the configured rule since 2026-11-29): k is the
-#   ratio of orbit-averaged drag power over the last revolution before the epoch,
-#   SGP4's density model (non-rotating, as SGP4's theory is) against NRLMSISE-00 with
-#   the co-rotating atmosphere, both along SGP4's states (:func:`density_ratio_factor`).
-# * "bstar_decay_match" (variant B): k is SGP4's mean semimajor-axis decay over a span
-#   before the epoch (from SGP4's own mean elements) over truth's drag-induced decay of
-#   the semimajor axis along the same SGP4 states at the B* A/m (Gauss's equation;
-#   :func:`decay_match_factor`).
+# * "bstar_decay_match_rev" (the configured rule since 2026-12-01): k is SGP4's mean
+#   semimajor-axis decay over the last revolution before the epoch (from SGP4's own
+#   mean elements) over truth's drag-induced decay of the semimajor axis along the same
+#   SGP4 states at the B* A/m (Gauss's equation; :func:`decay_match_factor`).
+# * "bstar_density_ratio" (variant A; the configured rule from 2026-11-29 to
+#   2026-12-01): k is the ratio of orbit-averaged drag power over the last revolution
+#   before the epoch, SGP4's density model (non-rotating, as SGP4's theory is) against
+#   NRLMSISE-00 with the co-rotating atmosphere, both along SGP4's states
+#   (:func:`density_ratio_factor`). Along osculating states SGP4's power law is not
+#   SGP4's own decay rate for eccentric orbits, hence the change.
+# * "bstar_decay_match" (variant B): as the configured rule, over a fixed span
+#   (``decay_span_s``, default the fit span) instead of one revolution.
 
 
 def sgp4_density_s_km(perigee_alt_km: float, cfg: TruthConfig) -> float:
@@ -428,7 +484,9 @@ def sgp4_density_kg_m3(r_km: np.ndarray, perigee_alt_km: float, cfg: TruthConfig
     density of the config (0.15696615 kg / (m^2 ER) / 6378.135 km = 2.461e-8 kg/m^3).
     SGP4 never evaluates a density pointwise: its secular drag terms are this power law
     integrated analytically over the mean orbit. Here it is evaluated along SGP4's
-    osculating states, which is what variant A compares with NRLMSISE-00.
+    osculating states, which is what variant A compares with NRLMSISE-00 (and why
+    variant A is not SGP4's own decay rate for eccentric orbits, whose osculating
+    perigee sits up to about 10 km from the mean one).
     """
     s = sgp4_density_s_km(perigee_alt_km, cfg)
     h = np.asarray(r_km, dtype=np.float64) - SGP4_EARTH_RADIUS_KM
@@ -500,7 +558,10 @@ def decay_match_factor(
     mu_m3_s2: float,
     cfg: TruthConfig,
 ) -> tuple[float, float, float]:
-    """Variant B's factor k from states over the decay span (pure numpy, no JVM).
+    """A decay match's factor k from states over its span (pure numpy, no JVM).
+
+    The configured rule ``bstar_decay_match_rev`` calls it on the last revolution before
+    the epoch, variant B (``bstar_decay_match``) on its fixed span.
 
     SGP4's decay: its mean semimajor axis at the last sample (the epoch) minus at the
     first, from SGP4's own mean elements. Zonal gravity changes no mean semimajor
@@ -717,6 +778,61 @@ def sgp4_mean_sma_km(sat, offsets_s: np.ndarray) -> np.ndarray:
             raise ValueError(f"SGP4 error {err} at {dt:+.1f} s from the epoch")
         out[j] = float(sat.am) * SGP4_EARTH_RADIUS_KM
     return out
+
+
+def sgp4_epoch_decay_rate_km_s(sat) -> float:
+    """SGP4's analytic mean semimajor-axis decay rate at the epoch, km/s (a diagnostic).
+
+    Written out from sgp4init's near-Earth drag initialisation (Hoots and Roehrich 1980;
+    Vallado et al. 2006), not read from the library: the secular mean semimajor axis is
+    ``a(t) = a0 (1 - C1 t - D2 t^2 - ...)^2``, so at the epoch ``da/dt = -2 a0 C1`` with
+
+        C1 = B* C2,  C2 = q0ms24 xi^4 n0 (1 - eta^2)^(-7/2)
+             [a0 (1 + 3/2 eta^2 + 4 e eta + e eta^3)
+              + 3/8 J2 xi / (1 - eta^2) (3 cos^2 i - 1) (8 + 24 eta^2 + 3 eta^4)],
+
+    ``xi = 1 / (a0 - s)``, ``eta = a0 e xi``, ``q0ms24 = ((q0 - s) / R)^4`` (q0 = 120 km, s
+    from SGP4's rule for the perigee), and a0, n0 the un-Kozai'd mean semimajor axis and
+    motion, all in Earth radii and minutes. Deep-space orbits (period of 225 minutes or
+    more) are refused: their drag terms differ and no LEO window has one. Used to check
+    the SGP4 side of the decay match (SGP4's mean decay read from the library,
+    :func:`sgp4_mean_sma_km`) against the theory; it never sets a factor.
+
+    Args:
+        sat: an initialised ``sgp4.api.Satrec`` (its WGS-72 constants, elements and B*).
+    """
+    xke, j2, re = float(sat.xke), float(sat.j2), float(sat.radiusearthkm)
+    e, inc, bstar = float(sat.ecco), float(sat.inclo), float(sat.bstar)
+    n_kozai = float(sat.no_kozai)  # rad/min
+    cosio2 = math.cos(inc) ** 2
+    omeosq = 1.0 - e * e
+    ak = (xke / n_kozai) ** (2.0 / 3.0)
+    d1 = 0.75 * j2 * (3.0 * cosio2 - 1.0) / (math.sqrt(omeosq) * omeosq)
+    de = d1 / (ak * ak)
+    adel = ak * (1.0 - de * de - de * (1.0 / 3.0 + 134.0 * de * de / 81.0))
+    de = d1 / (adel * adel)
+    n0 = n_kozai / (1.0 + de)
+    if 2.0 * math.pi / n0 >= 225.0:
+        raise ValueError("deep-space orbit (period >= 225 min): not covered")
+    a0 = (xke / n0) ** (2.0 / 3.0)
+    perigee_km = (a0 * (1.0 - e) - 1.0) * re
+    if perigee_km >= 156.0:
+        s_km = 78.0
+    elif perigee_km >= 98.0:
+        s_km = perigee_km - 78.0
+    else:
+        s_km = 20.0
+    q0ms24 = ((120.0 - s_km) / re) ** 4
+    xi = 1.0 / (a0 - (s_km / re + 1.0))
+    eta = a0 * e * xi
+    etasq = eta * eta
+    psisq = abs(1.0 - etasq)
+    coef1 = q0ms24 * xi**4 / psisq**3.5
+    c2 = coef1 * n0 * (a0 * (1.0 + 1.5 * etasq + e * eta * (4.0 + etasq))
+                       + 0.375 * j2 * xi / psisq * (3.0 * cosio2 - 1.0)
+                       * (8.0 + 3.0 * etasq * (8.0 + etasq)))
+    c1 = bstar * c2
+    return -2.0 * a0 * c1 * re / 60.0
 
 
 @dataclass(frozen=True)
@@ -979,7 +1095,9 @@ class TruthResult:
             ``reentry``), or None.
         stop_t_tt_s: when the re-entry altitude was crossed (TT seconds), the
             initial epoch for a start below it, else None.
-        area_to_mass_m2_per_kg: the A/m used.
+        area_to_mass_m2_per_kg: the A/m used. None without drag, and under a
+            calibrated rule for a start below the re-entry altitude (dropped before
+            the calibration, so no A/m was calibrated or flown).
         start_scale: the start rule's factor k (1.0 for ``sgp4_state_direct``;
             None for the fitted rule, whose start is the fitted state).
         n_evaluations: right-hand-side evaluations of the forward integration
@@ -1016,12 +1134,13 @@ class AreaToMassCalibration:
         area_to_mass_bstar_m2_per_kg: the B*-derived A/m it scales.
         area_to_mass_m2_per_kg: the calibrated A/m, ``factor`` times the above.
         factor: k.
-        span_s: length of the sample span used (one revolution for the density ratio,
-            the decay span for the decay match), ending at the epoch.
+        span_s: length of the sample span used, ending at the epoch: one revolution
+            cut to whole sample steps for the density ratio and the one-revolution
+            decay match, the decay span for the fixed-span decay match.
         n_samples: SGP4 states used.
         sgp4_side, truth_side: the two quantities whose ratio is k: the drag-power
             integrals (kg/s^2) for the density ratio, the semimajor-axis decays (km,
-            truth's at the B* A/m) for the decay match.
+            truth's at the B* A/m) for both decay matches.
         density_ratio: unweighted time-averaged SGP4 density over truth's density on
             the same samples (diagnostic, both rules).
         wall_s: wall-clock time of the calibration.
@@ -1039,6 +1158,60 @@ class AreaToMassCalibration:
     wall_s: float
 
 
+def calibration_span_s(samples: Sgp4FitSamples, cfg: TruthConfig) -> float:
+    """Length of the calibration span ending at the epoch, s.
+
+    One SGP4 mean-motion period, ``2 pi sqrt(a^3 / mu_WGS72)`` with SGP4's mean
+    semimajor axis at the epoch (the last sample), for ``bstar_density_ratio`` and
+    ``bstar_decay_match_rev``; ``decay_span_s`` (default the fit span) for
+    ``bstar_decay_match``.
+    """
+    if cfg.area_to_mass_rule == DECAY_MATCH_AREA_TO_MASS_RULE:
+        return float(cfg.fit_span_s if cfg.decay_span_s is None else cfg.decay_span_s)
+    a_epoch_m = float(samples.sgp4_mean_sma_km[-1]) * 1000.0
+    return 2.0 * math.pi * math.sqrt(a_epoch_m**3 / (cfg.sgp4_mu_km3_s2 * 1.0e9))
+
+
+def calibration_span_samples(
+    t0_tt_s: float, samples: Sgp4FitSamples, cfg: TruthConfig
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """The sample times a calibration uses, and a check that they cover its span (no JVM).
+
+    Keeps the samples in ``[t0 - span, t0]`` (:func:`calibration_span_s`). They are
+    ``fit_step_s`` apart and end at the epoch, so the kept samples start up to one step
+    after ``t0 - span``: the span is cut to whole steps (for one revolution, up to 60 s
+    short at the configured step). Anything shorter is refused: samples that start later
+    than one step after ``t0 - span`` (a fit span shorter than the calibration span, for
+    example one shorter than the orbit's period) or a gap wider than one step would
+    calibrate on part of the span without saying so.
+
+    Returns:
+        ``(t, keep, span)``: the kept times, the boolean mask over ``samples``, and the
+        span (s).
+
+    Raises:
+        ValueError: if the kept samples don't cover the span, or are fewer than 3.
+    """
+    span = calibration_span_s(samples, cfg)
+    # a microsecond of slack so a span equal to a multiple of the step keeps its first
+    # sample
+    tol = 1.0e-6
+    keep = samples.t_tt_s >= t0_tt_s - span - tol
+    t = samples.t_tt_s[keep]
+    if t.size < 3:
+        raise ValueError(f"only {t.size} samples in the calibration span")
+    covered = t0_tt_s - float(t[0])
+    gaps = np.diff(t)
+    if covered < span - cfg.fit_step_s - tol or float(gaps.max()) > cfg.fit_step_s + tol:
+        raise ValueError(
+            f"{cfg.area_to_mass_rule}: the samples cover {covered:.1f} s before the epoch "
+            f"(largest gap {float(gaps.max()):.1f} s) but the calibration span is {span:.1f} s "
+            f"at a {cfg.fit_step_s:g} s step; the fit span ({cfg.fit_span_s:.1f} s) must "
+            "cover the whole calibration span"
+        )
+    return t, keep, span
+
+
 def calibrate_area_to_mass(
     initial: Trajectory,
     samples: Sgp4FitSamples,
@@ -1050,15 +1223,16 @@ def calibrate_area_to_mass(
 
     Evaluates truth's atmosphere (NRLMSISE-00 with the run's space-weather copy, the
     configured switches, Orekit's co-rotating atmosphere velocity) along the SGP4
-    samples, then :func:`density_ratio_factor` (``bstar_density_ratio``, over the last
-    revolution before the epoch: the samples within one SGP4 mean-motion period of
-    it) or :func:`decay_match_factor` (``bstar_decay_match``, over ``decay_span_s``,
-    default the whole fit span). Only samples at or before the epoch exist
-    (:func:`_check_fit_samples` refuses later ones), so nothing after the start enters.
+    samples of the calibration span (:func:`calibration_span_samples`), then
+    :func:`density_ratio_factor` (``bstar_density_ratio``, over the last revolution
+    before the epoch) or :func:`decay_match_factor` (``bstar_decay_match_rev``, over the
+    same last revolution; ``bstar_decay_match``, over ``decay_span_s``, default the
+    whole fit span). Only samples at or before the epoch exist (:func:`_check_fit_samples`
+    refuses later ones), so nothing after the start enters.
 
     Raises:
-        ValueError: for the B* rule, fewer than 3 samples in the span, a B* that gives
-            no A/m, or a factor that is not positive and finite.
+        ValueError: for the B* rule, samples that don't cover the calibration span, a
+            B* that gives no A/m, or a factor that is not positive and finite.
         TypeError: for samples without SGP4's extras.
         SpaceWeatherRangeError: if ``space_weather`` is a :class:`SpaceWeatherCopy`
             and the span is outside its checked range.
@@ -1070,23 +1244,14 @@ def calibrate_area_to_mass(
         raise TypeError("a calibrated A/m needs Sgp4FitSamples (fit_samples_from_elsets "
                         "under a calibrated rule)")
     wall0 = time.perf_counter()
+    t0 = float(initial.t_tt_s[0])
+    # checked before Orekit is touched: the samples must cover the whole span
+    t, keep, _ = calibration_span_samples(t0, samples, cfg)
+    a2m_ref = area_to_mass_from_bstar(float(bstar_per_er), cfg)
     ctx = _context(cfg)
     from org.hipparchus.geometry.euclidean.threed import Vector3D
 
     atm = ctx.atmosphere(space_weather)
-    a2m_ref = area_to_mass_from_bstar(float(bstar_per_er), cfg)
-    t0 = float(initial.t_tt_s[0])
-    if cfg.area_to_mass_rule == DENSITY_RATIO_AREA_TO_MASS_RULE:
-        a_epoch_m = float(samples.sgp4_mean_sma_km[-1]) * 1000.0
-        span = 2.0 * math.pi * math.sqrt(a_epoch_m**3 / (cfg.sgp4_mu_km3_s2 * 1.0e9))
-    else:
-        span = cfg.fit_span_s if cfg.decay_span_s is None else cfg.decay_span_s
-    # a microsecond of slack so a span equal to a multiple of the step keeps its first
-    # sample
-    keep = samples.t_tt_s >= t0 - span - 1.0e-6
-    if int(keep.sum()) < 3:
-        raise ValueError(f"only {int(keep.sum())} samples in the calibration span")
-    t = samples.t_tt_s[keep]
     if isinstance(space_weather, SpaceWeatherCopy):
         # propagate_truth checks the whole run; a direct call is checked here
         space_weather.check_window(float(t[0]), t0)
@@ -1104,6 +1269,8 @@ def calibrate_area_to_mass(
         k, s_side, t_side, plain = density_ratio_factor(
             t, r, v, rho, vatm, samples.sgp4_perigee_alt_km, cfg)
     else:
+        # both decay matches: the fixed span and the one-revolution rule differ only in
+        # which samples were kept above
         k, s_side, t_side = decay_match_factor(
             t, r, v, rho, vatm, samples.sgp4_mean_sma_km[keep], a2m_ref, ctx.mu, cfg)
         rho_s = sgp4_density_kg_m3(np.linalg.norm(r, axis=1) / 1000.0,
@@ -1560,27 +1727,32 @@ def propagate_truth(
     start = _scaled(initial, k)
     record = None
 
+    # A calibrated area-to-mass rule replaces the B*-derived A/m before the fit, so the
+    # fit and the forward run fly the same drag. An explicit A/m is never calibrated.
+    calibrates = (a2m is not None and area_to_mass_m2_per_kg is None
+                  and cfg.area_to_mass_rule != BSTAR_AREA_TO_MASS_RULE)
+
     alt0 = initial_geodetic_altitude_km(cfg, start)
     if alt0 < cfg.reentry_altitude_km:
+        # Dropped before calibration: under a calibrated rule no A/m was calibrated or
+        # flown, so none is reported (not the B*-derived value under the rule's name).
         return TruthResult(
             norad_id=initial.norad_id,
             status="reentry",
             stop_t_tt_s=t0,
-            area_to_mass_m2_per_kg=a2m,
+            area_to_mass_m2_per_kg=None if calibrates else a2m,
             start_scale=None if fitted else k,
             n_evaluations=0,
             wall_s=time.perf_counter() - wall0,
             message=(
                 f"initial geodetic altitude {alt0:.1f} km is below "
                 f"{cfg.reentry_altitude_km} km; not propagated"
+                + ("; no area-to-mass calibration made" if calibrates else "")
             ),
         )
 
-    # A calibrated area-to-mass rule replaces the B*-derived A/m before the fit, so the
-    # fit and the forward run fly the same drag. An explicit A/m is never calibrated.
     calibration = None
-    if (a2m is not None and area_to_mass_m2_per_kg is None
-            and cfg.area_to_mass_rule != BSTAR_AREA_TO_MASS_RULE):
+    if calibrates:
         calibration = calibrate_area_to_mass(initial, fit_samples, bstar_per_er, cfg,
                                              space_weather)
         a2m = calibration.area_to_mass_m2_per_kg
@@ -1954,14 +2126,20 @@ __all__ = [
     "BSTAR_AREA_TO_MASS_RULE",
     "CALIBRATED_AREA_TO_MASS_RULES",
     "DENSITY_RATIO_AREA_TO_MASS_RULE",
+    "DECAY_MATCH_AREA_TO_MASS_RULE",
+    "DECAY_MATCH_REV_AREA_TO_MASS_RULE",
+    "DECAY_SPAN_REVOLUTION",
     "CONFIG_PATH",
     "SGP4_EARTH_RADIUS_KM",
     "Sgp4FitSamples",
     "calibrate_area_to_mass",
+    "calibration_span_s",
+    "calibration_span_samples",
     "decay_match_factor",
     "density_ratio_factor",
     "sgp4_density_kg_m3",
     "sgp4_density_s_km",
+    "sgp4_epoch_decay_rate_km_s",
     "sgp4_mean_sma_km",
     "EPOCH_START_RULE",
     "FIT_START_RULE",

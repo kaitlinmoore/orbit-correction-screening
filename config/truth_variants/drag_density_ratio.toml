@@ -10,10 +10,11 @@
 # with only the values below changed (plus the [truth.drag.calibration] table);
 # everything else, the fitted start included, is the configured truth. Runs with this
 # file are labelled with the variant name and measured what calibrated drag does to the
-# residual (scripts/dragcal_analysis.py). On 2026-11-29 config/truth.toml adopted this
-# rule, so this file now parses to the configured truth (tests/test_breakdown.py
-# checks that, and that it differs from config/truth_variants/drag_bstar.toml in these
-# fields only); it is kept as the file those runs used.
+# residual (scripts/dragcal_analysis.py). config/truth.toml used this rule (rule A) from
+# 2026-11-29 to 2026-12-01; since then it uses "bstar_decay_match_rev", and this file is
+# rule A's variant: it reproduces the rule-A runs (same parsed settings as their run
+# manifests). tests/test_breakdown.py checks that it differs from
+# config/truth_variants/drag_bstar.toml in these fields only.
 #   area_to_mass_rule = "bstar_density_ratio"
 #
 # Truth propagator configuration (read by orbit_correction.truth_prop.load_truth_config).
