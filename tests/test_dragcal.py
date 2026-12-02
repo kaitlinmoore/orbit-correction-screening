@@ -1,9 +1,11 @@
 """Tests for the calibrated-drag scripts' deterministic pieces.
 
 ``scripts/dragcal_area_to_mass.py`` (the rule configurations, the state-based span
-formula, the summary quantiles) and ``scripts/dragcal_analysis.py`` (the drag ratio, the
-B* = 0 comparison, the solar-bin spread). Inputs are synthetic and built here; the
-calibration itself is tested in ``tests/test_truth_prop.py``.
+formula, the summary quantiles), ``scripts/dragcal_analysis.py`` (the drag ratio, the
+B* = 0 comparison, the solar-bin spread) and ``scripts/dragcal_decay_rev.py`` (the two
+rules compared, the eccentricity bins, the slope ratio, the exact-period sampling).
+Inputs are synthetic and built here; the calibration itself is tested in
+``tests/test_truth_prop.py``.
 """
 
 import importlib
@@ -20,6 +22,7 @@ from .conftest import REPO
 sys.path.insert(0, str(REPO / "scripts"))
 A2M = importlib.import_module("dragcal_area_to_mass")
 ANALYSIS = importlib.import_module("dragcal_analysis")
+DECAY_REV = importlib.import_module("dragcal_decay_rev")
 DAY = 86400.0
 
 
@@ -153,3 +156,28 @@ def test_space_weather_dependence_finds_a_planted_correlation():
     assert cell["n"] == n and cell["median_abs_fraction"] == pytest.approx(0.025)
     assert cell["spearman_dap"] == pytest.approx(1.0)
     assert cell["spearman_df107"] is None or math.isnan(cell["spearman_df107"])
+
+
+def test_decay_rev_compares_rule_a_with_the_configured_rule():
+    cfgs = DECAY_REV.configs()
+    assert cfgs["decay_rev"] == truth_prop.load_truth_config()
+    assert cfgs["rule_a"] == truth_prop.load_truth_config(
+        DECAY_REV.VARIANTS / "drag_density_ratio.toml")
+    assert [DECAY_REV.ecc_bin(e) for e in (0.0, 0.0009999, 0.001, 0.0049, 0.005, 0.0199,
+                                          0.02, 0.1)] == [
+        "<0.001", "<0.001", "0.001-0.005", "0.001-0.005", "0.005-0.02", "0.005-0.02",
+        ">=0.02", ">=0.02"]
+
+
+def test_decay_rev_slope_ratio_and_exact_period_samples():
+    dt = 60.0 * np.arange(1441)
+    sgp4 = -2.0e-3 * dt                                   # m, a steady decay
+    wiggle = 5.0 * np.sin(2 * np.pi * dt / 5700.0)        # once per revolution
+    truth = 1.1 * sgp4 + wiggle - wiggle[0]
+    assert DECAY_REV.slope_ratio(truth, sgp4, dt, 4 * 5700.0) == pytest.approx(1.1, abs=0.02)
+    assert DECAY_REV.slope_ratio(1.1 * sgp4, sgp4, dt, DAY) == pytest.approx(1.1, rel=1e-12)
+    cfg = DECAY_REV.configs()["decay_rev"]
+    period = 5712.345
+    off = truth_prop.fit_sample_offsets_s(DECAY_REV.exact_period_cfg(cfg, period))
+    assert off.size == DECAY_REV.EXACT_SAMPLES and off[-1] == 0.0
+    assert off[0] == pytest.approx(-period, abs=1e-6)
