@@ -700,20 +700,49 @@ def test_area_to_mass_log_fields():
     tcfg = T.load_truth_config()
     cal = T.AreaToMassCalibration(
         rule=tcfg.area_to_mass_rule, area_to_mass_bstar_m2_per_kg=0.001,
-        area_to_mass_m2_per_kg=0.03, factor=30.0, span_s=5800.0, n_samples=97,
-        sgp4_side=3.0, truth_side=0.1, density_ratio=28.0, wall_s=0.04)
+        area_to_mass_m2_per_kg=0.03, factor=30.0, span_s=5760.0, n_samples=97,
+        sgp4_side=-0.03, truth_side=-0.001, density_ratio=28.0, wall_s=0.04)
     out = G._area_to_mass_fields(NS(area_to_mass_m2_per_kg=0.03, area_to_mass_calibration=cal),
                                  tcfg)
-    assert out == {"area_to_mass_rule": "bstar_density_ratio", "area_to_mass_m2_per_kg": 0.03,
+    assert out == {"area_to_mass_rule": "bstar_decay_match_rev",
+                   "area_to_mass_calibrated": True, "area_to_mass_m2_per_kg": 0.03,
                    "area_to_mass_factor": 30.0,
                    "area_to_mass_calibration": dataclasses.asdict(cal)}
     json.dumps(out)  # a log record is JSON
     bstar = dataclasses.replace(tcfg, area_to_mass_rule=T.BSTAR_AREA_TO_MASS_RULE)
     out = G._area_to_mass_fields(NS(area_to_mass_m2_per_kg=0.001,
                                     area_to_mass_calibration=None), bstar)
-    assert out == {"area_to_mass_rule": "bstar", "area_to_mass_m2_per_kg": 0.001,
+    assert out == {"area_to_mass_rule": "bstar", "area_to_mass_calibrated": None,
+                   "area_to_mass_m2_per_kg": 0.001,
                    "area_to_mass_factor": None, "area_to_mass_calibration": None}
     assert G._area_to_mass_fields(None, tcfg)["area_to_mass_m2_per_kg"] is None
+    assert G._area_to_mass_fields(None, tcfg)["area_to_mass_calibrated"] is None
+
+
+def test_window_dropped_before_calibration_logs_no_calibration():
+    """A window dropped before the calibration under a calibrated rule (a start below the
+    re-entry altitude, or a failed job): no factor, no A/m, no A/m flags, and the record
+    says no calibration was made, even if the truth result carries a B*-derived A/m."""
+    from types import SimpleNamespace as NS
+
+    from orbit_correction import truth_prop as T
+
+    tcfg = T.load_truth_config()
+    flags = G.AreaToMassFlags()
+    dropped = NS(status="reentry", area_to_mass_m2_per_kg=5.0, area_to_mass_calibration=None,
+                 start_fit=None)
+    out = G._area_to_mass_fields(dropped, tcfg)
+    assert out == {"area_to_mass_rule": "bstar_decay_match_rev",
+                   "area_to_mass_calibrated": False, "area_to_mass_m2_per_kg": None,
+                   "area_to_mass_factor": None, "area_to_mass_calibration": None}
+    assert G._flags(dropped, 1000.0, flags, "PAY", tcfg) == []
+    # without the config, the flags read the result itself (the earlier behaviour)
+    assert G._flags(dropped, 1000.0, flags, "PAY") == [
+        "area_to_mass_above_threshold", "intact_area_to_mass_above_threshold"]
+    # under the B* rule the B* A/m is the A/m, and is flagged
+    bstar = dataclasses.replace(tcfg, area_to_mass_rule=T.BSTAR_AREA_TO_MASS_RULE)
+    assert G._area_to_mass_fields(dropped, bstar)["area_to_mass_m2_per_kg"] == 5.0
+    assert G._flags(dropped, 1000.0, flags, "DEB", bstar) == ["area_to_mass_above_threshold"]
 
 
 def test_start_below_the_floor_gets_its_own_status(elsets, sw, rcfg):
@@ -798,7 +827,7 @@ def tcfg():
 
 
 def _run(tmp_path, elsets, sw, rcfg, gcfg, runner=None, chunk=3, windows=None, restart=None,
-         truth_cfg=None, dt=None, plan_extra=None):
+         truth_cfg=None, dt=None, plan_extra=None, area_flags=None):
     from orbit_correction import truth_prop as T
 
     w = windows if windows is not None else _windows(elsets, gcfg)
@@ -807,7 +836,8 @@ def _run(tmp_path, elsets, sw, rcfg, gcfg, runner=None, chunk=3, windows=None, r
         dt = dt[dt <= DAY]
     runner = runner or FakeTruth(w, dt)
     strata = G.window_strata(w, sw, rcfg, gcfg)
-    settings = G.RunSettings(run_id="test", label="baseline", chunk_windows=chunk, n_workers=1)
+    settings = G.RunSettings(run_id="test", label="baseline", chunk_windows=chunk, n_workers=1,
+                             area_flags=area_flags or G.AreaToMassFlags())
     man = G.run_generation(w, tmp_path / "run", settings, dt_s=dt, residual_cfg=rcfg,
                            space_weather=sw, strata=strata, truth_runner=runner,
                            truth_cfg=truth_cfg or T.load_truth_config(),
@@ -852,13 +882,14 @@ def test_run_writes_chunks_log_and_manifest(tmp_path, elsets, sw, rcfg, gcfg):
     assert man["plan"]["fit_rms_flag_m"] == 1000.0 and man["flags"] == {}
     # the area-to-mass rule and flag thresholds are pinned in the plan; the log carries
     # the object type, the rule and the A/m (None here: the stand-in truth sets none)
-    assert man["plan"]["area_to_mass_rule"] == "bstar_density_ratio"
+    assert man["plan"]["area_to_mass_rule"] == "bstar_decay_match_rev"
     assert man["plan"]["area_to_mass_flags"] == {
         "area_to_mass_flag_m2_per_kg": 1.0, "intact_area_to_mass_flag_m2_per_kg": 0.1,
         "intact_object_types": ["PAY", "R/B"]}
     assert man["flags_by_object_type_band"] == {}
     assert [r["object_type"] for r in log] == ["PAY", "R/B", "DEB", "PAY"] * 2
-    assert all(r["area_to_mass_rule"] == "bstar_density_ratio"
+    assert all(r["area_to_mass_rule"] == "bstar_decay_match_rev"
+               and r["area_to_mass_calibrated"] in (None, False)
                and r["area_to_mass_m2_per_kg"] is None and r["area_to_mass_factor"] is None
                and r["area_to_mass_calibration"] is None for r in log)
     # the unwrapped angle's extent is logged for kept windows, None for dropped ones
@@ -955,6 +986,44 @@ def test_resume_refuses_shifted_horizons(tmp_path, elsets, sw, rcfg, gcfg):
     shifted = dt + np.r_[0.0, np.ones(dt.size - 1)]  # every horizon but t0 moved by 1 s
     msg = _resume_changed(tmp_path, elsets, sw, rcfg, gcfg, dt=shifted)
     assert "horizons_sha256" in msg
+
+
+def _truth_variant(change: str, tmp_path):
+    """The configured truth with its area-to-mass rule changed (or named nowhere)."""
+    from orbit_correction import truth_prop as T
+
+    cfg = T.load_truth_config()
+    if change == "no_rule_in_file":
+        # a file that names no rule (and so has no span setting) loads as "bstar"
+        text = T.CONFIG_PATH.read_text()
+        old = "\n".join(ln for ln in text.splitlines()
+                        if not ln.startswith(("area_to_mass_rule", "decay_span")))
+        (tmp_path / "old_truth.toml").write_text(old)
+        return T.load_truth_config(tmp_path / "old_truth.toml")
+    span = None if change == T.DECAY_MATCH_AREA_TO_MASS_RULE else cfg.decay_span_s
+    return dataclasses.replace(cfg, area_to_mass_rule=change, decay_span_s=span)
+
+
+@pytest.mark.parametrize("change", ["bstar", "bstar_density_ratio", "bstar_decay_match",
+                                    "no_rule_in_file"])
+def test_resume_refuses_another_area_to_mass_rule(tmp_path, elsets, sw, rcfg, gcfg, change):
+    """The configured rule is pinned: resuming with any other rule, or with a config file
+    that names none (the B* rule), is refused as a different run."""
+    other = _truth_variant(change, tmp_path)
+    assert other.area_to_mass_rule != "bstar_decay_match_rev"
+    msg = _resume_changed(tmp_path, elsets, sw, rcfg, gcfg, truth_cfg=other)
+    assert "area_to_mass_rule" in msg and "truth_settings_sha256" in msg
+
+
+@pytest.mark.parametrize("flags", [
+    G.AreaToMassFlags(area_to_mass_flag_m2_per_kg=2.0),
+    G.AreaToMassFlags(intact_area_to_mass_flag_m2_per_kg=0.2),
+    G.AreaToMassFlags(intact_object_types=("PAY",)),
+], ids=["any_object", "intact", "intact_types"])
+def test_resume_refuses_other_area_to_mass_flag_thresholds(tmp_path, elsets, sw, rcfg, gcfg,
+                                                           flags):
+    msg = _resume_changed(tmp_path, elsets, sw, rcfg, gcfg, area_flags=flags)
+    assert "area_to_mass_flags" in msg
 
 
 @pytest.mark.parametrize("column, edit", [

@@ -178,7 +178,7 @@ What is implemented here and what is library behaviour:
 ## Limitations and scope
 
 - Truth is a numerical model (Orekit), not tracked positions.
-- Truth's area-to-mass ratio comes from B*, calibrated at the epoch so truth's drag matches SGP4's density model over the last revolution; it inherits B*'s errors (amplified at high altitude), and some calibrated values are implausible for the object (flagged in the generation log, not dropped). After the epoch truth drag follows NRLMSISE-00, so the drag part of the target is NRLMSISE-00 against SGP4's atmosphere, not real decay.
+- Truth's area-to-mass ratio comes from B*, calibrated at the epoch so truth's drag decay matches SGP4's own mean decay over the last revolution; it inherits B*'s errors (amplified at high altitude), and some calibrated values are implausible for the object (flagged in the generation log, not dropped). After the epoch truth drag follows NRLMSISE-00, so the drag part of the target is NRLMSISE-00 against SGP4's atmosphere, not real decay.
 - v1 covers LEO, non-maneuvering objects only, and the non-maneuvering rule is approximate. None of its parts is a historical maneuver record:
   - The status part uses each object's *current* SATCAT status, not its status at each epoch.
   - It misclassifies non-propulsive operational satellites as maneuverable. TIMED is one example (held out anyway as a validation object).

@@ -430,6 +430,10 @@ def _fit_cfg(**changes):
     drag level; the calibrated rules have their own tests below.
     """
     changes.setdefault("area_to_mass_rule", BSTAR)
+    if changes["area_to_mass_rule"] == T.DECAY_MATCH_AREA_TO_MASS_RULE:
+        # the fixed-span decay match: the fit span unless a span is named (the
+        # configured "revolution" span belongs to the one-revolution rule)
+        changes.setdefault("decay_span_s", None)
     return dataclasses.replace(T.load_truth_config(), start_rule=FIT, **changes)
 
 
@@ -473,10 +477,10 @@ def test_default_is_the_fitted_rule_with_a_quarter_day_span(tmp_path):
     text = (REPO / "config" / "truth.toml").read_text()
     assert 'rule = "fit_to_sgp4_before_epoch"' in text
     old = "\n".join(line for line in text.splitlines()
-                    if not line.startswith(("fit_", "area_to_mass_rule")))
+                    if not line.startswith(("fit_", "area_to_mass_rule", "decay_span")))
     old = old.replace('rule = "fit_to_sgp4_before_epoch"', 'rule = "preserve_sgp4_mean_motion"')
     (tmp_path / "old.toml").write_text(old)
-    assert T.load_truth_config(tmp_path / "old.toml") == epoch_cfg()
+    assert T.load_truth_config(tmp_path / "old.toml") == epoch_cfg(decay_span_s=None)
     for bad in (
         dict(fit_span_s=0.0),
         dict(fit_step_s=-60.0),
@@ -1462,7 +1466,7 @@ def main():
     assert res.start_fit is not None and res.start_fit.converged, res.start_fit
     # the configured truth calibrates A/m in the worker
     cal = res.area_to_mass_calibration
-    assert cal is not None and cal.rule == T.DENSITY_RATIO_AREA_TO_MASS_RULE, cal
+    assert cal is not None and cal.rule == T.DECAY_MATCH_REV_AREA_TO_MASS_RULE, cal
     assert res.area_to_mass_m2_per_kg == cal.area_to_mass_m2_per_kg
     assert not T.jvm_started() and "jpype" not in sys.modules
     print("OK", res.start_fit.iterations, res.start_fit.rms_m)
@@ -1531,7 +1535,7 @@ def test_paths_exist():
 # Calibrated area-to-mass rules (exploratory truth variants)
 # --------------------------------------------------------------------------------------
 
-DENSITY_RATIO, DECAY_MATCH = T.CALIBRATED_AREA_TO_MASS_RULES
+DENSITY_RATIO, DECAY_MATCH, DECAY_MATCH_REV = T.CALIBRATED_AREA_TO_MASS_RULES
 OMEGA_EARTH = 7.292115e-5  # rad/s, for synthetic co-rotating atmospheres
 
 
@@ -1548,32 +1552,116 @@ def _circular_samples(alt_km, inc_deg, n, span_s, mu=MU_KM * 1e9):
     return t, pos, vel, r, v
 
 
-def test_default_area_to_mass_rule_is_the_density_ratio(tmp_path):
-    """Since 2026-11-29: the density-ratio calibration; "bstar" kept for comparison."""
+def test_default_area_to_mass_rule_is_the_one_revolution_decay_match(tmp_path):
+    """Since 2026-12-01: the decay match over the last revolution; the density ratio
+    (2026-11-29 to 2026-12-01), the fixed-span decay match and "bstar" kept for comparison."""
     cfg = T.load_truth_config()
-    assert cfg.area_to_mass_rule == T.DENSITY_RATIO_AREA_TO_MASS_RULE == DENSITY_RATIO
+    assert cfg.area_to_mass_rule == T.DECAY_MATCH_REV_AREA_TO_MASS_RULE == DECAY_MATCH_REV
+    assert DECAY_MATCH_REV == "bstar_decay_match_rev"
+    assert (DENSITY_RATIO, DECAY_MATCH) == ("bstar_density_ratio", "bstar_decay_match")
     assert T.BSTAR_AREA_TO_MASS_RULE == "bstar"
-    assert cfg.decay_span_s is None
-    # a file that names no rule (every file written before 2026-11-29) is the B* rule
+    assert cfg.decay_span_s == T.DECAY_SPAN_REVOLUTION == "revolution"
+    # the dataclass default is the configured truth too
+    assert T.TruthConfig.__dataclass_fields__["area_to_mass_rule"].default == DECAY_MATCH_REV
+    # a file that names no rule (every file written before 2026-11-29, which has no span
+    # setting either) is the B* rule
     text = (REPO / "config" / "truth.toml").read_text()
-    assert 'area_to_mass_rule = "bstar_density_ratio"' in text
-    old = "\n".join(ln for ln in text.splitlines() if not ln.startswith("area_to_mass_rule"))
+    assert 'area_to_mass_rule = "bstar_decay_match_rev"' in text
+    old = "\n".join(ln for ln in text.splitlines()
+                    if not ln.startswith(("area_to_mass_rule", "decay_span")))
     (tmp_path / "old.toml").write_text(old)
     assert T.load_truth_config(tmp_path / "old.toml") == dataclasses.replace(
-        cfg, area_to_mass_rule=BSTAR)
+        cfg, area_to_mass_rule=BSTAR, decay_span_s=None)
     # the calibration needs the fitted start: an epoch-state rule must name "bstar"
     with pytest.raises(ValueError, match="fitted start"):
         dataclasses.replace(cfg, start_rule=EPOCH)
     assert (cfg.sgp4_density_q0_km, cfg.sgp4_density_s_km) == (120.0, 78.0)
-    assert set(T.AREA_TO_MASS_RULES) == {"bstar", DENSITY_RATIO, DECAY_MATCH}
+    assert set(T.AREA_TO_MASS_RULES) == {"bstar", DENSITY_RATIO, DECAY_MATCH, DECAY_MATCH_REV}
+
+
+def test_decay_span_setting(tmp_path):
+    """The span is "revolution" or days, never both; the one-revolution rule takes only
+    "revolution" (and gets it if the file leaves it out); the fixed-span rule refuses it."""
+    text = (REPO / "config" / "truth.toml").read_text()
+    line = '\ndecay_span = "revolution"\n'  # the setting, not the comments that name it
+    assert text.count(line) == 1
+    no_span = text.replace(line, "\n")
+    (tmp_path / "no_span.toml").write_text(no_span)
+    assert T.load_truth_config(tmp_path / "no_span.toml") == T.load_truth_config()
+    both = text.replace(line, line + "decay_span_days = 0.25\n")
+    (tmp_path / "both.toml").write_text(both)
+    with pytest.raises(ValueError, match="both"):
+        T.load_truth_config(tmp_path / "both.toml")
+    (tmp_path / "bad.toml").write_text(text.replace(line, '\ndecay_span = "orbit"\n'))
+    with pytest.raises(ValueError, match="decay_span must be"):
+        T.load_truth_config(tmp_path / "bad.toml")
+    days = text.replace(line, "\ndecay_span_days = 0.125\n").replace(
+        'area_to_mass_rule = "bstar_decay_match_rev"', 'area_to_mass_rule = "bstar_decay_match"')
+    (tmp_path / "days.toml").write_text(days)
+    cfg = T.load_truth_config(tmp_path / "days.toml")
+    assert (cfg.area_to_mass_rule, cfg.decay_span_s) == (DECAY_MATCH, 0.125 * DAY)
+    base = T.load_truth_config()
+    with pytest.raises(ValueError, match="one revolution"):
+        dataclasses.replace(base, decay_span_s=0.1 * DAY)
+    with pytest.raises(ValueError, match="bstar_decay_match_rev"):
+        dataclasses.replace(base, area_to_mass_rule=DECAY_MATCH)
+    with pytest.raises(ValueError, match="decay_span_s must be"):
+        dataclasses.replace(base, area_to_mass_rule=DECAY_MATCH, decay_span_s="orbit")
+    # the rules that don't match a decay ignore the span
+    assert dataclasses.replace(base, area_to_mass_rule=DENSITY_RATIO).decay_span_s == "revolution"
+    assert dataclasses.replace(base, area_to_mass_rule=DECAY_MATCH_REV,
+                               decay_span_s=None).decay_span_s == "revolution"
+
+
+def test_span_setting_without_a_calibrated_rule_is_refused(tmp_path):
+    """A copy of truth.toml with its rule line dropped would load as "bstar"; with the span
+    setting still in it, the loader refuses it rather than carry the span silently. The
+    same for a file that names "bstar" with a span. Without the span the copy loads as
+    "bstar", as saved configs from before the rule existed do."""
+    text = (REPO / "config" / "truth.toml").read_text()
+    rule_line = 'area_to_mass_rule = "bstar_decay_match_rev"\n'
+    span_line = '\ndecay_span = "revolution"\n'
+    assert text.count(rule_line) == 1 and text.count(span_line) == 1
+    no_rule = text.replace(rule_line, "")
+    (tmp_path / "no_rule.toml").write_text(no_rule)
+    with pytest.raises(ValueError, match="names no area_to_mass_rule .* decay span"):
+        T.load_truth_config(tmp_path / "no_rule.toml")
+    (tmp_path / "no_rule_days.toml").write_text(
+        no_rule.replace(span_line, "\ndecay_span_days = 0.25\n"))
+    with pytest.raises(ValueError, match="decay span"):
+        T.load_truth_config(tmp_path / "no_rule_days.toml")
+    (tmp_path / "bstar_span.toml").write_text(
+        text.replace(rule_line, 'area_to_mass_rule = "bstar"\n'))
+    with pytest.raises(ValueError, match="names area_to_mass_rule 'bstar' .* decay span"):
+        T.load_truth_config(tmp_path / "bstar_span.toml")
+    (tmp_path / "no_rule_no_span.toml").write_text(no_rule.replace(span_line, "\n"))
+    old_style = T.load_truth_config(tmp_path / "no_rule_no_span.toml")
+    assert (old_style.area_to_mass_rule, old_style.decay_span_s) == (BSTAR, None)
+
+
+def test_every_tracked_truth_config_names_its_area_to_mass_rule():
+    """Every config file in the repo names its rule. The loader still reads a file with
+    no rule as "bstar" (saved configs of earlier runs keep their meaning), so a new
+    variant copied without the line would silently get the B* rule; this catches it."""
+    import tomllib
+
+    paths = [REPO / "config" / "truth.toml",
+             *sorted((REPO / "config" / "truth_variants").glob("*.toml"))]
+    assert len(paths) >= 7
+    for p in paths:
+        drag = tomllib.loads(p.read_text())["truth"]["drag"]
+        assert drag.get("area_to_mass_rule") in T.AREA_TO_MASS_RULES, p.name
+        assert T.load_truth_config(p).area_to_mass_rule == drag["area_to_mass_rule"], p.name
 
 
 def test_calibrated_rule_validation():
     base = T.load_truth_config()
     with pytest.raises(ValueError, match="area_to_mass_rule"):
         dataclasses.replace(base, area_to_mass_rule="physical")
-    with pytest.raises(ValueError, match="fitted start"):
-        dataclasses.replace(base, area_to_mass_rule=DECAY_MATCH, start_rule=EPOCH)
+    for rule in T.CALIBRATED_AREA_TO_MASS_RULES:
+        with pytest.raises(ValueError, match="fitted start"):
+            dataclasses.replace(base, area_to_mass_rule=rule, start_rule=EPOCH,
+                                decay_span_s=None)
     with pytest.raises(ValueError, match="decay_span_s"):
         dataclasses.replace(base, area_to_mass_rule=DECAY_MATCH, decay_span_s=DAY)
     with pytest.raises(ValueError, match="s < q0"):
@@ -1686,9 +1774,34 @@ def test_fit_samples_carry_sgp4_extras_only_under_a_calibrated_rule(monkeypatch)
         back = pickle.loads(pickle.dumps(s))  # how a job reaches a worker
         np.testing.assert_array_equal(back.sgp4_mean_sma_km, s.sgp4_mean_sma_km)
         assert back.sgp4_perigee_alt_km == s.sgp4_perigee_alt_km
+        if rule == DECAY_MATCH_REV:
+            # SGP4's state one period before the epoch, apart from the samples
+            period = T.calibration_span_s(s, _fit_cfg(area_to_mass_rule=rule))
+            assert len(s.span_start) == 1 and s.span_start.source == "sgp4"
+            assert s.span_start.t_tt_s[0] == pytest.approx(epoch - period, abs=1e-6)
+            assert s.span_start.t_tt_s[0] not in s.t_tt_s
+            assert s.span_start_mean_sma_km > s.sgp4_mean_sma_km[-1]  # decayed since
+            np.testing.assert_array_equal(back.span_start.r_gcrf_km, s.span_start.r_gcrf_km)
+            assert back.span_start_mean_sma_km == s.span_start_mean_sma_km
+        else:
+            assert s.span_start is None and s.span_start_mean_sma_km is None
     assert asked_states and max(float(a.max()) for a in asked_states) == 0.0
     assert asked_mean and max(float(a.max()) for a in asked_mean) <= 0.0
     assert s.t_tt_s.max() == epoch
+
+
+def test_period_longer_than_the_fit_span_gets_no_start_state_and_is_refused():
+    """No JVM: under the one-revolution rule a fit span shorter than the period leaves no
+    room for the span's start state. The samples come back without one (the batch goes
+    on), and the calibration refuses the window for not covering its span."""
+    cfg = _fit_cfg(area_to_mass_rule=DECAY_MATCH_REV, fit_span_s=3600.0)
+    el = _gravity_elset(_gp_record(25544), SAMPLE_EPOCH_UTC, hp_km=800.0, bstar=1e-4)
+    res = T.fit_samples_from_elsets(el, cfg)[0]
+    assert res.status.ok and res.trajectory.span_start is None
+    _, init = _fit_inputs(el)
+    with pytest.raises(ValueError, match="cover"):
+        T.calibrate_area_to_mass(init, res.trajectory, 1e-4, cfg, "unused")
+    assert not T.jvm_started() or "orekit_jpype" in sys.modules
 
 
 def test_sgp4_fit_samples_validation():
@@ -1704,6 +1817,27 @@ def test_sgp4_fit_samples_validation():
                          sgp4_perigee_alt_km=600.0)
     with pytest.raises(ValueError):
         s.sgp4_mean_sma_km[0] = 1.0  # read-only, like the states
+
+    def start(t_s, nid=1):
+        return Trajectory(nid, np.array([t_s]), r[:1], v[:1], "sgp4")
+
+    def with_start(st, am=7000.1):
+        return T.Sgp4FitSamples(1, t, r, v, "sgp4", sgp4_mean_sma_km=np.full(3, 7000.0),
+                                sgp4_perigee_alt_km=600.0, span_start=st,
+                                span_start_mean_sma_km=am)
+
+    assert with_start(start(-90.0)).span_start_mean_sma_km == 7000.1
+    with pytest.raises(ValueError, match="together"):
+        with_start(start(-90.0), am=None)
+    with pytest.raises(ValueError, match="together"):
+        with_start(None)
+    for bad in (start(-130.0), start(0.0), start(30.0)):  # outside, or not before the last
+        with pytest.raises(ValueError, match="within the samples"):
+            with_start(bad)
+    with pytest.raises(ValueError, match="same object"):
+        with_start(start(-90.0, nid=2))
+    with pytest.raises(ValueError, match="positive"):
+        with_start(start(-90.0), am=-1.0)
 
 
 def test_calibration_refuses_samples_after_the_epoch_before_any_jvm():
@@ -1839,10 +1973,12 @@ def test_decay_match_makes_truth_decay_as_sgp4_does(ctx, sw_copy):
 
 
 @datagen
-def test_decay_match_reads_no_sgp4_state_after_the_epoch(ctx, sw_copy, monkeypatch):
-    """The whole calibrated path under poisoned SGP4: every SGP4 state after the epoch is
-    garbage and every mean-element time is checked; the run is ok and its calibration is
-    the one computed from clean samples."""
+@pytest.mark.parametrize("rule", T.CALIBRATED_AREA_TO_MASS_RULES)
+def test_calibrated_rules_read_no_sgp4_state_after_the_epoch(ctx, sw_copy, monkeypatch, rule):
+    """The whole calibrated path under poisoned SGP4, for every calibrated rule (the
+    configured one included): every SGP4 state after the epoch is garbage and every
+    mean-element time is checked; the run is ok and its calibration is the one computed
+    from clean samples."""
     from orbit_correction import cheap_prop
 
     el, row, init = _calibrated_case(e=0.02)
@@ -1863,7 +1999,7 @@ def test_decay_match_reads_no_sgp4_state_after_the_epoch(ctx, sw_copy, monkeypat
 
     monkeypatch.setattr(cheap_prop, "_sgp4_teme", poisoned)
     monkeypatch.setattr(T, "sgp4_mean_sma_km", spy_am)
-    cfg = _fit_cfg(area_to_mass_rule=DECAY_MATCH)
+    cfg = _fit_cfg(area_to_mass_rule=rule)
     samples = T.fit_samples_from_elsets(el, cfg)[0].trajectory
     res = T.propagate_truth(init, row["bstar_per_earth_radii"],
                             T.output_grid(epoch, DAY, 600.0), cfg, sw_copy, fit_samples=samples)
@@ -1873,4 +2009,369 @@ def test_decay_match_reads_no_sgp4_state_after_the_epoch(ctx, sw_copy, monkeypat
     monkeypatch.setattr(cheap_prop, "_sgp4_teme", real)
     clean = T.fit_samples_from_elsets(el, cfg)[0].trajectory
     again = T.calibrate_area_to_mass(init, clean, row["bstar_per_earth_radii"], cfg, sw_copy)
+    assert res.area_to_mass_calibration.rule == rule
     assert res.area_to_mass_calibration.factor == again.factor
+
+
+@datagen
+@pytest.mark.parametrize("rule", T.CALIBRATED_AREA_TO_MASS_RULES)
+def test_calibration_reads_no_space_weather_after_the_epochs_slot(ctx, tmp_path, rule):
+    """The space-weather side of the leak boundary, for every calibrated rule. k is the
+    same, to the bit, when the copy's later days (3-hour Kp and ap, daily Kp sum and Ap,
+    F10.7 observed and adjusted, their 81-day means) and the epoch day's later 3-hour
+    slots (and its daily Kp sum and Ap, which summarise them) are altered. It changes
+    when the ap of the slot containing the epoch is altered: the last samples read that
+    slot, which runs up to 3 hours past the epoch."""
+    from orbit_correction.spaceweather import parse_spaceweather
+
+    epoch_utc, slot = "2024-06-15T13:30:00", 4  # 12-15 UT, three later slots that day
+    el = _gravity_elset(_gp_record(25544), epoch_utc, hp_km=350.0, e=0.03, bstar=3e-4)
+    row, init = _fit_inputs(el)
+    cfg = _fit_cfg(area_to_mass_rule=rule)
+    samples = T.fit_samples_from_elsets(el, cfg)[0].trajectory
+    t0, bstar = row["epoch_tt_s"], row["bstar_per_earth_radii"]
+    sw = parse_spaceweather(SW_FIXTURE)
+    day = np.datetime64(epoch_utc[:10], "D")
+    later, same = sw.dates > day, sw.dates == day
+    assert same.any() and later.any()
+
+    def factor(name, change=None):
+        kp, ap = sw.kp_x10.copy(), sw.ap.copy()
+        sc = {k: v.copy() for k, v in sw.scalars.items()}
+        if change:
+            change(kp, ap, sc)
+        copy = T.write_space_weather_copy(
+            dataclasses.replace(sw, kp_x10=kp, ap=ap, scalars=sc), tmp_path / f"{name}.txt",
+            t0 - cfg.fit_span_s, t0 + DAY)
+        return T.calibrate_area_to_mass(init, samples, bstar, cfg, copy).factor
+
+    def after_the_slot(kp, ap, sc):
+        kp[later], ap[later] = 70.0, 200.0
+        kp[same, slot + 1:], ap[same, slot + 1:] = 70.0, 200.0
+        for m in (later, same):
+            sc["kp_sum_x10"][m], sc["ap_avg"][m] = 560.0, 200.0
+        for name in ("f107_obs", "f107_adj"):
+            sc[name][later] += 100.0
+        for name in ("f107_obs_ctr81", "f107_adj_ctr81", "f107_obs_lst81", "f107_adj_lst81"):
+            sc[name][later] += 50.0
+
+    def the_slot(kp, ap, sc):
+        kp[same, slot], ap[same, slot] = 70.0, 200.0
+
+    base = factor("base")
+    assert factor("after_the_slot", after_the_slot) == base
+    assert abs(factor("the_slot", the_slot) / base - 1.0) > 1e-3
+
+
+# -- The configured rule: the decay match over the last revolution -------------------
+
+
+def _osculating_sma_m(ctx, cfg, start, a2m, sw_copy, t_end):
+    """Truth's osculating semimajor axis (m) at ``t_end`` from ``start``, flown with A/m
+    ``a2m`` (None: drag off), backwards or forwards. Same start, so the difference
+    between a drag run and a drag-free one is truth's own drag decay."""
+    c = cfg if a2m is not None else dataclasses.replace(cfg, atmosphere="none")
+    prop, _, _ = T.build_propagator(c, start, a2m, sw_copy if a2m is not None else None)
+    t0 = float(start.t_tt_s[0])
+    st = prop.propagate(ctx.date(t0), ctx.date(float(t_end)))
+    p, w = st.getPVCoordinates(ctx.gcrf).getPosition(), st.getPVCoordinates(ctx.gcrf).getVelocity()
+    r = np.array([[p.getX(), p.getY(), p.getZ()]])
+    v = np.array([[w.getX(), w.getY(), w.getZ()]])
+    return float(elements(r, v, ctx.mu)[0][0])
+
+
+#: The decay test's cases: (perigee km, eccentricity, B*). Near-circular and eccentric,
+#: both low enough that a revolution's decay is metres, not millimetres.
+DECAY_REV_CASES = {"near_circular": (450.0, 0.001, 3e-4), "eccentric": (350.0, 0.03, 3e-4),
+                   "high_eccentricity": (300.0, 0.08, 3e-4)}
+#: Tolerances on truth's decay over SGP4's (|ratio - 1|). With the span exactly one
+#: period (2026-12-01): over the calibration revolution 1.006 / 1.010 / 1.003 for the three
+#: cases (also 1.008 at 500 km, e = 0.05 and 1.007 at 300 km, e = 0.0005); over the next
+#: two revolutions 0.994 / 0.991 / 0.989 (1.017, 0.986). With the span cut to whole 60 s
+#: samples they were 1.008 / 1.003 / 0.997 (1.006, 1.008) and 0.996 / 0.985 / 0.983 (1.016,
+#: 0.987). The calibration revolution differs from 1 by Gauss's integral running along
+#: SGP4's states rather than truth's; the next revolutions also by space weather.
+DECAY_REV_TOL = {"calibration_rev": 0.02, "next_two_revs": 0.03}
+
+
+@datagen
+@pytest.mark.parametrize("case", sorted(DECAY_REV_CASES))
+def test_default_rule_makes_truth_decay_as_sgp4_does(ctx, sw_copy, case):
+    """Truth flown with the calibrated A/m, against a drag-free twin from the same epoch
+    state: the difference of their osculating semimajor axes after whole revolutions is
+    truth's own drag decay (independent of the Gauss integral the calibration uses).
+    Over the calibration revolution (backwards from the epoch) it equals SGP4's mean
+    decay over that revolution; over the next two revolutions it stays close, as space
+    weather moves little in two revolutions."""
+    from orbit_correction.cheap_prop import satrec_from_row
+
+    hp, e, bstar = DECAY_REV_CASES[case]
+    el, row, init = _calibrated_case(hp_km=hp, e=e, bstar=bstar)
+    cfg = _fit_cfg(area_to_mass_rule=DECAY_MATCH_REV)
+    samples = T.fit_samples_from_elsets(el, cfg)[0].trajectory
+    cal = T.calibrate_area_to_mass(init, samples, bstar, cfg, sw_copy)
+    assert cal.rule == DECAY_MATCH_REV
+    start = T._scaled(init, T.start_rule_scale(ctx.mu, cfg))
+    t0 = float(init.t_tt_s[0])
+    period = T.calibration_span_s(samples, cfg)
+    assert cal.span_s == pytest.approx(period, abs=1e-6)  # exactly one period
+    sat = satrec_from_row(row)
+    ratios = {}
+    for label, dt in (("calibration_rev", -period), ("next_two_revs", 2.0 * period)):
+        drag = _osculating_sma_m(ctx, cfg, start, cal.area_to_mass_m2_per_kg, sw_copy, t0 + dt)
+        free = _osculating_sma_m(ctx, cfg, start, None, sw_copy, t0 + dt)
+        # both as a(later) - a(earlier), negative for a decaying orbit
+        truth_km = (drag - free) / 1000.0 * np.sign(dt)
+        am = []
+        for x in (0.0, dt):  # SGP4's mean a after the epoch too: this checks, not calibrates
+            err, _, _ = sat.sgp4_tsince(x / 60.0)
+            assert err == 0
+            am.append(float(sat.am) * T.SGP4_EARTH_RADIUS_KM)
+        sgp4_km = (am[1] - am[0]) * np.sign(dt)
+        assert sgp4_km < 0 and truth_km < 0
+        ratios[label] = truth_km / sgp4_km
+    assert ratios["calibration_rev"] == pytest.approx(1.0, abs=DECAY_REV_TOL["calibration_rev"])
+    assert ratios["next_two_revs"] == pytest.approx(1.0, abs=DECAY_REV_TOL["next_two_revs"])
+
+
+
+@pytest.mark.parametrize("hp_km, e, bstar", [(450.0, 0.001, 3e-4), (350.0, 0.03, 3e-4),
+                                             (300.0, 0.08, 3e-4), (1500.0, 0.0005, 1e-3)])
+def test_sgp4_side_matches_the_analytic_decay_rate(hp_km, e, bstar):
+    """The decay match's SGP4 side, SGP4's mean semimajor axis read from the library over
+    the last revolution before the epoch, against sgp4init's drag coefficients written
+    out independently (sgp4_epoch_decay_rate_km_s, -2 a0 C1): the rate at the epoch to
+    1e-6, and the decay over exactly one period (the samples plus SGP4's state at the
+    span's start) to the rate times the period to 1e-4 (the t^2 terms)."""
+    from orbit_correction.cheap_prop import satrec_from_row
+
+    row = _gravity_elset(_gp_record(25544), SAMPLE_EPOCH_UTC, hp_km=hp_km, e=e,
+                         bstar=bstar).to_pylist()[0]
+    sat = satrec_from_row(row)
+    rate = T.sgp4_epoch_decay_rate_km_s(sat)
+    assert rate < 0
+    am = T.sgp4_mean_sma_km(sat, np.array([-30.0, 0.0]))
+    # the library's own rate at the epoch, by a backward difference over 30 s
+    assert (am[1] - am[0]) / 30.0 == pytest.approx(rate, rel=1e-6)
+    cfg = _fit_cfg(area_to_mass_rule=DECAY_MATCH_REV)
+    el = _gravity_elset(_gp_record(25544), SAMPLE_EPOCH_UTC, hp_km=hp_km, e=e, bstar=bstar)
+    res = T.fit_samples_from_elsets(el, cfg)[0]
+    t, _, _, am, span = T.calibration_span_states(res.epoch_tt_s, res.trajectory, cfg)
+    assert t[-1] - t[0] == pytest.approx(span, abs=1e-6)  # exactly one period
+    assert am[-1] - am[0] == pytest.approx(rate * span, rel=1e-4)
+    # the span is SGP4's own period, from its un-Kozai'd mean semimajor axis (Satrec.a)
+    a_m = sat.a * T.SGP4_EARTH_RADIUS_KM * 1000.0
+    assert span == pytest.approx(2 * np.pi * np.sqrt(a_m**3 / 398600.8e9), rel=1e-9)
+
+
+def test_calibration_refuses_samples_that_miss_part_of_the_span():
+    """Checked before Orekit is touched: a fit span shorter than one revolution, or a gap
+    in the samples, would calibrate on part of the span; both are refused. Up to one
+    sample step short (the span cut to whole steps) is accepted."""
+    period = 5554.0  # s, about 450 km
+    a_km = (398600.8 * (period / (2 * np.pi)) ** 2) ** (1 / 3)
+
+    def samples(offsets):
+        n = offsets.size
+        return T.Sgp4FitSamples(1, offsets, np.tile([a_km, 0.0, 0.0], (n, 1)),
+                                np.tile([0.0, 7.5, 0.0], (n, 1)), "sgp4",
+                                sgp4_mean_sma_km=np.full(n, a_km), sgp4_perigee_alt_km=450.0)
+
+    init = Trajectory(1, np.array([0.0]), np.array([[a_km, 0.0, 0.0]]),
+                      np.array([[0.0, 7.5, 0.0]]), "sgp4")
+    for rule in (DECAY_MATCH_REV, DENSITY_RATIO):
+        cfg = _fit_cfg(area_to_mass_rule=rule)
+        assert T.calibration_span_s(samples(T.fit_sample_offsets_s(cfg)), cfg) == pytest.approx(
+            period, rel=1e-9)
+        # the configured samples: kept from within one step of a revolution back
+        t, _, _ = T.calibration_span_samples(0.0, samples(T.fit_sample_offsets_s(cfg)), cfg)
+        assert period - 60.0 < -t[0] <= period
+        short = _fit_cfg(area_to_mass_rule=rule, fit_span_s=3600.0)
+        with pytest.raises(ValueError, match="cover"):
+            T.calibration_span_samples(0.0, samples(T.fit_sample_offsets_s(short)), short)
+        with pytest.raises(ValueError, match="cover"):
+            T.calibrate_area_to_mass(init, samples(T.fit_sample_offsets_s(short)), 1e-4,
+                                     short, "unused")
+        gap = T.fit_sample_offsets_s(cfg)
+        gap = gap[(gap < -3000.0) | (gap > -2800.0)]
+        with pytest.raises(ValueError, match="gap"):
+            T.calibration_span_samples(0.0, samples(gap), cfg)
+    # the one-revolution decay match integrates over exactly one period: it needs SGP4's
+    # state at the span's start, at the span's start, and starts from it
+    cfg = _fit_cfg(area_to_mass_rule=DECAY_MATCH_REV)
+    plain = samples(T.fit_sample_offsets_s(cfg))
+    with pytest.raises(ValueError, match="span's start"):
+        T.calibration_span_states(0.0, plain, cfg)
+    with pytest.raises(ValueError, match="span's start"):
+        T.calibrate_area_to_mass(init, plain, 1e-4, cfg, "unused")
+
+    def started(t_start):
+        st = Trajectory(1, np.array([t_start]), np.array([[a_km, 1.0, 0.0]]),
+                        np.array([[0.0, 7.5, 0.0]]), "sgp4")
+        return dataclasses.replace(plain, span_start=st, span_start_mean_sma_km=a_km + 0.01)
+
+    with pytest.raises(ValueError, match="span starts at"):
+        T.calibration_span_states(0.0, started(-period + 1.0), cfg)
+    t, r, _, am, span = T.calibration_span_states(0.0, started(-period), cfg)
+    assert t[0] == pytest.approx(-period, abs=1e-6) and -span == t[0]
+    assert np.all(np.diff(t) > 0) and t.size == np.sum(plain.t_tt_s >= -period) + 1
+    assert r[0, 1] == 1.0 and am[0] == a_km + 0.01
+    # rule A on the same samples: its span stays cut to whole steps, no start state
+    a_cfg = _fit_cfg(area_to_mass_rule=DENSITY_RATIO)
+    t, *_ = T.calibration_span_states(0.0, started(-period), a_cfg)
+    assert period - 60.0 < -t[0] < period
+    # the fixed-span decay match: its span, not a revolution
+    b = _fit_cfg(area_to_mass_rule=DECAY_MATCH)
+    assert T.calibration_span_s(samples(T.fit_sample_offsets_s(b)), b) == b.fit_span_s
+    assert not T.jvm_started() or "orekit_jpype" in sys.modules
+
+
+def _kepler_states(t_s, t_perigee_s, a_km, e, mu_km3_s2):
+    """Two-body states (km, km/s) in the orbit plane at times ``t_s``, perigee at
+    ``t_perigee_s`` (Kepler's equation by Newton's method)."""
+    n = np.sqrt(mu_km3_s2 / a_km**3)
+    m = n * (np.asarray(t_s, dtype=np.float64) - t_perigee_s)
+    ea = m.copy()
+    for _ in range(50):
+        ea = ea - (ea - e * np.sin(ea) - m) / (1.0 - e * np.cos(ea))
+    b = a_km * np.sqrt(1.0 - e * e)
+    r = np.column_stack([a_km * (np.cos(ea) - e), b * np.sin(ea), np.zeros_like(ea)])
+    rdot = n * a_km / (1.0 - e * np.cos(ea))
+    v = np.column_stack([-rdot * np.sin(ea),
+                         rdot * np.sqrt(1.0 - e * e) * np.cos(ea), np.zeros_like(ea)])
+    return r, v
+
+
+#: The exact-span tests' tolerance on k (60 s samples plus the span's start state) over k
+#: from 1 s samples of the same revolution. First run (2026-12-01): synthetic 6e-5 (300 km,
+#: e = 0.05) to 1.5e-4 (e = 0.08); NRLMSISE-00 along SGP4, 300 km, e = 0.05: 3.7e-4. The
+#: span cut to whole 60 s steps was off by 4.8% on the synthetic case.
+EXACT_SPAN_K_TOL = 1.0e-3
+
+
+@pytest.mark.parametrize("hp_km, e", [(300.0, 0.05), (300.0, 0.08)])
+def test_exact_span_integrates_a_perigee_in_the_partial_first_interval(hp_km, e):
+    """No JVM: a two-body orbit whose period is not a multiple of 60 s, with perigee inside
+    the partial first interval (between one period before the epoch and the first 60 s
+    sample), and an exponential atmosphere (50 km scale height) that puts most of the
+    drag at perigee. k from the configured samples plus the span's start state equals k
+    from 1 s samples of the same revolution; the span cut to whole 60 s steps (what the
+    density ratio uses) misses the perigee pass and does not."""
+    mu = 398600.8
+    rp = T.SGP4_EARTH_RADIUS_KM + hp_km
+    a = rp / (1.0 - e)
+    period = 2 * np.pi * np.sqrt(a**3 / mu)
+    partial = period - 60.0 * np.floor(period / 60.0)
+    assert partial > 20.0
+    t0 = 7.8e8
+    t_perigee = t0 - period + partial / 2.0
+    rate = -1.0e-5  # SGP4's mean decay, km/s (sets only the SGP4 side)
+    ks = {}
+    for step in (60.0, 1.0):
+        cfg = _fit_cfg(area_to_mass_rule=DECAY_MATCH_REV, fit_step_s=step)
+        t = t0 + T.fit_sample_offsets_s(cfg)
+        r, v = _kepler_states(t, t_perigee, a, e, mu)
+        rs, vs = _kepler_states(np.array([t0 - period]), t_perigee, a, e, mu)
+        samples = T.Sgp4FitSamples(
+            1, t, r, v, "sgp4", sgp4_mean_sma_km=a + rate * (t - t0), sgp4_perigee_alt_km=hp_km,
+            span_start=Trajectory(1, np.array([t0 - period]), rs, vs, "sgp4"),
+            span_start_mean_sma_km=a - rate * period)
+
+        def k_of(tt, rr, vv, am, c=cfg):
+            rho = 1e-11 * np.exp(-(np.linalg.norm(rr, axis=1) - rp) / 50.0)
+            return T.decay_match_factor(tt, rr * 1e3, vv * 1e3, rho, np.zeros_like(rr), am,
+                                        0.01, mu * 1e9, c)[0]
+
+        tt, rr, vv, am, span = T.calibration_span_states(t0, samples, cfg)
+        assert span == pytest.approx(period, rel=1e-12)
+        assert tt[0] == pytest.approx(t0 - period, abs=1e-6) and tt[-1] == t0
+        ks[step] = k_of(tt, rr, vv, am)
+        if step == 60.0:
+            assert tt[0] < t_perigee < tt[1]  # perigee in the partial first interval
+            _, keep, _ = T.calibration_span_samples(t0, samples, cfg)
+            ks["cut"] = k_of(t[keep], r[keep], v[keep], samples.sgp4_mean_sma_km[keep])
+    assert ks[60.0] / ks[1.0] == pytest.approx(1.0, abs=EXACT_SPAN_K_TOL)
+    assert abs(ks["cut"] / ks[1.0] - 1.0) > 0.03
+
+
+@datagen
+def test_exact_span_matches_dense_sampling_with_perigee_in_the_partial_interval(ctx, sw_copy):
+    """The configured rule along real SGP4 states and NRLMSISE-00: 300 km, e = 0.05, the
+    mean anomaly set so that perigee falls in the partial first interval (checked on the
+    1 s states). k from the configured 60 s samples plus SGP4's state one period before
+    the epoch equals k from 1 s samples of the same revolution (each with its own start
+    state), and both spans are exactly one period."""
+    hp, e, bstar = 300.0, 0.05, 3e-4
+    cfg = _fit_cfg(area_to_mass_rule=DECAY_MATCH_REV)
+    el = _gravity_elset(_gp_record(25544), SAMPLE_EPOCH_UTC, hp_km=hp, e=e, ma_deg=0.0,
+                        bstar=bstar)
+    period = T.calibration_span_s(T.fit_samples_from_elsets(el, cfg)[0].trajectory, cfg)
+    first = 60.0 * np.floor(period / 60.0)  # the first 60 s sample, s before the epoch
+    # next perigee half the partial interval after the epoch (the mean anomaly leaves the
+    # period unchanged)
+    ma = 360.0 - 360.0 * 0.5 * (period - first) / period
+    el = _gravity_elset(_gp_record(25544), SAMPLE_EPOCH_UTC, hp_km=hp, e=e, ma_deg=ma,
+                        bstar=bstar)
+    row, init = _fit_inputs(el)
+    t0 = float(init.t_tt_s[0])
+    cals = {}
+    for step in (60.0, 1.0):
+        c = dataclasses.replace(cfg, fit_step_s=step)
+        samples = T.fit_samples_from_elsets(el, c)[0].trajectory
+        cals[step] = T.calibrate_area_to_mass(init, samples, bstar, c, sw_copy)
+        assert cals[step].span_s == pytest.approx(period, abs=1e-6)
+        if step == 1.0:
+            tt, rr, *_ = T.calibration_span_states(t0, samples, c)
+            t_perigee = tt[np.argmin(np.linalg.norm(rr, axis=1))] - t0
+            assert -period < t_perigee < -first
+    assert cals[60.0].factor / cals[1.0].factor == pytest.approx(1.0, abs=EXACT_SPAN_K_TOL)
+
+
+@datagen
+def test_span_start_state_leaves_the_fitted_start_unchanged(ctx, sw_copy):
+    """The extra SGP4 state one period before the epoch is the calibration's only: the
+    fit reads the same samples under every rule, and fits the same start with or without
+    the extra state (at the same A/m)."""
+    el, row, init = _calibrated_case(hp_km=350.0, e=0.03)
+    cfg = _fit_cfg(area_to_mass_rule=DECAY_MATCH_REV)
+    samples = T.fit_samples_from_elsets(el, cfg)[0].trajectory
+    assert samples.span_start is not None
+    bare = dataclasses.replace(samples, span_start=None, span_start_mean_sma_km=None)
+    rule_a = T.fit_samples_from_elsets(el, _fit_cfg(area_to_mass_rule=DENSITY_RATIO))[0]
+    for name in ("t_tt_s", "r_gcrf_km", "v_gcrf_km_s", "sgp4_mean_sma_km"):
+        np.testing.assert_array_equal(getattr(samples, name), getattr(rule_a.trajectory, name))
+    fits = [T.fit_start_to_sgp4(init, s, row["bstar_per_earth_radii"], cfg, sw_copy,
+                                area_to_mass_m2_per_kg=0.02)
+            for s in (samples, bare)]
+    assert fits[0][1].status == fits[1][1].status == "converged"
+    np.testing.assert_allclose(fits[0][0].r_gcrf_km, fits[1][0].r_gcrf_km, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(fits[0][0].v_gcrf_km_s, fits[1][0].v_gcrf_km_s, rtol=0, atol=1e-12)
+
+
+@datagen
+def test_start_below_reentry_altitude_reports_no_calibration(ctx, sw_copy):
+    """Under a calibrated rule a start below the re-entry altitude returns before the
+    calibration: no calibration record and no A/m (none was calibrated or flown), and the
+    message says so. Under the B* rule the B*-derived A/m is still the A/m."""
+    t0 = utc_to_tt_seconds("2024-05-10T00:00:00")
+    init = circular_state(110.0, 0.0, t0)
+    off = T.fit_sample_offsets_s(_fit_cfg())
+    # stand-in samples on the same circle (never used: the run stops before the fit)
+    r_km = np.linalg.norm(init.r_gcrf_km[0])
+    w = np.linalg.norm(init.v_gcrf_km_s[0]) / r_km
+    u = w * off
+    r = r_km * np.column_stack([np.cos(u), np.sin(u), np.zeros_like(u)])
+    v = r_km * w * np.column_stack([-np.sin(u), np.cos(u), np.zeros_like(u)])
+    samples = T.Sgp4FitSamples(1, t0 + off, r, v, "sgp4",
+                               sgp4_mean_sma_km=np.full(off.size, r_km),
+                               sgp4_perigee_alt_km=110.0)
+    grid = T.output_grid(t0, DAY, 600.0)
+    cal_cfg = _fit_cfg(area_to_mass_rule=DECAY_MATCH_REV)
+    res = T.propagate_truth(init, 1e-4, grid, cal_cfg, sw_copy, fit_samples=samples)
+    assert res.status == "reentry" and res.n_evaluations == 0
+    assert res.area_to_mass_calibration is None and res.area_to_mass_m2_per_kg is None
+    assert "no area-to-mass calibration made" in res.message
+    res = T.propagate_truth(init, 1e-4, grid, _fit_cfg(), sw_copy, fit_samples=samples)
+    assert res.status == "reentry"
+    assert res.area_to_mass_m2_per_kg == T.area_to_mass_from_bstar(1e-4, _fit_cfg())
+    assert "calibration" not in res.message
