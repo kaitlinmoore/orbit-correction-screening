@@ -994,9 +994,10 @@ def _truth_variant(change: str, tmp_path):
 
     cfg = T.load_truth_config()
     if change == "no_rule_in_file":
-        # a file that names no rule loads as "bstar"
+        # a file that names no rule (and so has no span setting) loads as "bstar"
         text = T.CONFIG_PATH.read_text()
-        old = "\n".join(ln for ln in text.splitlines() if not ln.startswith("area_to_mass_rule"))
+        old = "\n".join(ln for ln in text.splitlines()
+                        if not ln.startswith(("area_to_mass_rule", "decay_span")))
         (tmp_path / "old_truth.toml").write_text(old)
         return T.load_truth_config(tmp_path / "old_truth.toml")
     span = None if change == T.DECAY_MATCH_AREA_TO_MASS_RULE else cfg.decay_span_s

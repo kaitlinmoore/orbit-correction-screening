@@ -44,8 +44,9 @@ atmosphere = "NRLMSISE-00"
 # over truth's drag-induced decay over the same revolution at the B*-derived A/m (Gauss's
 # equation, 2 a^2 / mu (v . a_drag), with NRLMSISE-00, the co-rotating atmosphere and
 # the run's space weather, along SGP4's states; truth_prop.decay_match_factor). The span
-# is one SGP4 mean-motion period ending at the epoch, cut to whole 60 s samples
-# ([truth.drag.calibration] decay_span = "revolution"). Only SGP4 states and mean
+# is exactly one SGP4 mean-motion period ending at the epoch: the fitted start's 60 s
+# samples within it plus SGP4's state one period before the epoch, which the fit doesn't
+# see ([truth.drag.calibration] decay_span = "revolution"). Only SGP4 states and mean
 # elements at or before the epoch are used; it needs the fitted start. From there
 # NRLMSISE-00 and the space weather drive drag.
 # Why the change: B* is fitted through SGP4's own analytic theory, so the decay the

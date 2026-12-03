@@ -28,9 +28,20 @@ revolution), on every window of the stratified train-role sample:
    truth run as configured (fitted start, calibrated A/m) and a drag-free twin from
    truth's own epoch state. The difference of their osculating semimajor axes is truth's
    drag decay; SGP4's mean semimajor axis over the same times (the library, after the
-   epoch: this checks the rule, it never sets a factor) is SGP4's. The ratio of their
-   least-squares slopes through the epoch over 2 revolutions, 4 revolutions and 1 day,
-   by band and eccentricity bin.
+   epoch: this checks the rule, it never sets a factor) is SGP4's. Primary estimator,
+   at whole periods P (one SGP4 mean-motion period, the calibration's span): at 2 and 4
+   revolutions, truth's decay over SGP4's at exactly 2P and 4P after the epoch (both
+   orbits have made the same number of perigee passes, whatever the phase of perigee at
+   the epoch); at 1 day, the ratio of the two decays averaged over the last whole
+   revolution within the day, [(N - 1) P, N P] with N = floor(1 day / P) (the average
+   takes out the twice-per-revolution J2 term that the twin difference carries once
+   truth and twin drift apart along track). Exact times n P are added to the output grid.
+   Secondary, labelled ``slope``: the ratio of least-squares slopes through the epoch
+   over 2P, 4P and N P on the 60 s grid. For eccentric orbits it depends on where
+   perigee falls after the epoch (truth's drag arrives in steps at perigee, SGP4's mean
+   decay is a ramp), so it is kept for comparison with the earlier tables, not as the
+   measure. Each window's first-perigee phase after the epoch is recorded, and both
+   estimators are tabulated by its tercile for e >= 0.02.
 3. **Targets.** The 7-day (and 1-day) |T| by band and eccentricity bin under both rules,
    from two generation runs of this sample made with ``scripts/generate_residuals.py``
    (``--rule-a-run`` with ``--truth-config config/truth_variants/drag_density_ratio.toml``,
@@ -75,6 +86,14 @@ EXACT_SAMPLES = 721
 #: The decay check's output step and length.
 DECAY_STEP_S = 60.0
 DECAY_HORIZON_S = DAY
+#: The decay check's horizons: label -> number of whole periods (None: the whole
+#: periods within DECAY_HORIZON_S).
+DECAY_HORIZONS = {"2rev": 2, "4rev": 4, "1d": None}
+#: Paired bootstrap of the change in median |T| between the rules: resamples and seed.
+BOOTSTRAP_N = 20000
+BOOTSTRAP_SEED = 20261201
+#: First-perigee phase terciles for the estimator comparison (e >= 0.02).
+PHASE_TERCILES = ((0.0, 1 / 3), (1 / 3, 2 / 3), (2 / 3, 1.0))
 #: Target horizons reported: the grid horizons nearest these (the grid's nearest to 1 day
 #: is 85,584 s).
 TARGET_HORIZONS_D = (1.0, 7.0)
@@ -115,11 +134,79 @@ def sma_m(r_km: np.ndarray, v_km_s: np.ndarray) -> np.ndarray:
 def slope_ratio(truth_da_m: np.ndarray, sgp4_da_m: np.ndarray, dt_s: np.ndarray,
                 span_s: float) -> float:
     """Truth's drag decay over SGP4's, as the ratio of least-squares slopes through the
-    epoch over ``[0, span]`` (short-periodic wiggles average out over whole revolutions)."""
+    epoch over ``[0, span]``. The secondary estimator: for eccentric orbits truth's decay
+    is a staircase with steps at perigee and SGP4's a ramp, so the ratio depends on
+    where perigee falls after the epoch (up to about +-12% at 2 revolutions)."""
     m = dt_s <= span_s + 1e-6
     st = float(np.sum(truth_da_m[m] * dt_s[m]) / np.sum(dt_s[m] ** 2))
     ss = float(np.sum(sgp4_da_m[m] * dt_s[m]) / np.sum(dt_s[m] ** 2))
     return st / ss
+
+
+def n_periods(label: str, period_s: float) -> int:
+    """Whole periods of a decay horizon (``DECAY_HORIZONS``)."""
+    n = DECAY_HORIZONS[label]
+    return int(DECAY_HORIZON_S // period_s) if n is None else n
+
+
+def regular_times() -> np.ndarray:
+    """The decay check's 60 s grid after the epoch (s), to DECAY_HORIZON_S."""
+    return DECAY_STEP_S * np.arange(int(DECAY_HORIZON_S / DECAY_STEP_S) + 1)
+
+
+def decay_times(period_s: float) -> np.ndarray:
+    """The decay check's times after the epoch (s): the 60 s grid plus every whole
+    period within DECAY_HORIZON_S, strictly increasing."""
+    whole = period_s * np.arange(1, int(DECAY_HORIZON_S // period_s) + 1)
+    return np.union1d(regular_times(), whole)
+
+
+def _index_of(t_s: np.ndarray, x_s: float) -> int:
+    i = int(np.argmin(np.abs(t_s - x_s)))
+    if abs(t_s[i] - x_s) > 1e-6:
+        raise ValueError(f"{x_s} s is not a time of the grid")
+    return i
+
+
+def whole_period_ratio(t_s: np.ndarray, truth_da_m: np.ndarray, sgp4_da_m: np.ndarray,
+                       period_s: float, n: int) -> float:
+    """Truth's decay over SGP4's at exactly ``n`` periods after the epoch (a grid time)."""
+    i = _index_of(t_s, n * period_s)
+    return float(truth_da_m[i] / sgp4_da_m[i])
+
+
+def last_revolution_ratio(t_s: np.ndarray, truth_da_m: np.ndarray, sgp4_da_m: np.ndarray,
+                          period_s: float, n: int) -> float:
+    """Ratio of the two decays averaged over the ``n``-th revolution, [(n - 1) P, n P]
+    (trapezoid over the grid times in it; both ends are grid times)."""
+    lo, hi = _index_of(t_s, (n - 1) * period_s), _index_of(t_s, n * period_s)
+    t = t_s[lo:hi + 1]
+    return float(np.trapezoid(truth_da_m[lo:hi + 1], t)
+                 / np.trapezoid(sgp4_da_m[lo:hi + 1], t))
+
+
+def decay_ratios(t_s: np.ndarray, truth_da_m: np.ndarray, sgp4_da_m: np.ndarray,
+                 period_s: float) -> dict[str, float]:
+    """Both estimators at every horizon: ``ratio_<label>`` (whole periods: the decays at
+    exactly n P for 2 and 4 revolutions, averaged over the last whole revolution for one
+    day) and ``slope_<label>`` (least-squares slopes on the 60 s grid)."""
+    regular = np.isin(t_s, regular_times())
+    out = {}
+    for label, fixed in DECAY_HORIZONS.items():
+        n = n_periods(label, period_s)
+        out[f"ratio_{label}"] = (
+            whole_period_ratio(t_s, truth_da_m, sgp4_da_m, period_s, n) if fixed is not None
+            else last_revolution_ratio(t_s, truth_da_m, sgp4_da_m, period_s, n))
+        out[f"slope_{label}"] = slope_ratio(truth_da_m[regular], sgp4_da_m[regular],
+                                            t_s[regular], n * period_s)
+    return out
+
+
+def first_perigee_phase(t_s: np.ndarray, r_km: np.ndarray, period_s: float) -> float:
+    """Time of the smallest radius in the first period after the epoch, over the period
+    (on the output grid; meaningful for eccentric orbits only)."""
+    m = t_s <= period_s + 1e-6
+    return float(t_s[m][int(np.argmin(np.linalg.norm(r_km[m], axis=1)))] / period_s)
 
 
 # --------------------------------------------------------------------------------------
@@ -135,10 +222,9 @@ def _init(cfgs, sw_copy, apc, do_decay):
 
 
 def _run(job):
-    init, samples, exact, bstar, am_fwd_m, period_s = job
+    init, samples, exact, bstar, dt, am_fwd_m, period_s = job
     out = {}
     t0 = float(init.t_tt_s[0])
-    dt = DECAY_STEP_S * np.arange(int(DECAY_HORIZON_S / DECAY_STEP_S) + 1)
     for name, cfg in _W["cfgs"].items():
         rec = {}
         try:
@@ -169,9 +255,9 @@ def _run(job):
                     da = (sma_m(tr.r_gcrf_km, tr.v_gcrf_km_s)
                           - sma_m(free.trajectory.r_gcrf_km, free.trajectory.v_gcrf_km_s))
                     ds = am_fwd_m - am_fwd_m[0]
-                    for lab, span in (("2rev", 2 * period_s), ("4rev", 4 * period_s),
-                                      ("1d", math.floor(DAY / period_s) * period_s)):
-                        rec[f"ratio_{lab}"] = slope_ratio(da, ds, dt, span)
+                    rec.update(decay_ratios(dt, da, ds, period_s))
+                    rec["first_perigee_phase"] = first_perigee_phase(dt, tr.r_gcrf_km,
+                                                                     period_s)
                     rec["truth_wall_s"] = res.wall_s
             except Exception as exc:  # noqa: BLE001
                 rec["status"] = f"exception: {type(exc).__name__}: {exc}"
@@ -270,6 +356,81 @@ def grouped(rows, value, keys=("altitude_band", "eccentricity_bin")) -> dict:
     return out
 
 
+def _pairs(rows, x_key, y_key, keep=lambda r: True):
+    xy = [(r[x_key], r[y_key]) for r in rows if keep(r)
+          and r[x_key] is not None and r[y_key] is not None
+          and math.isfinite(r[x_key]) and math.isfinite(r[y_key])]
+    return np.array(xy, dtype=float).reshape(-1, 2)
+
+
+def gap_dependence(rows) -> dict:
+    """Does the decay ratio follow the gap between the rules, x = k_A / k_new? Under a
+    rule that matches SGP4's decay it shouldn't; under rule A a slope near 1 is the gap
+    itself. Correlation and least-squares slope of (ratio - 1) on (x - 1), per rule,
+    horizon and estimator."""
+    for r in rows:
+        r["_k_a_over_k_new"] = (r["k_rule_a"] / r["k_decay_rev"]
+                                if r["k_rule_a"] and r["k_decay_rev"] else None)
+    groups = {"all": lambda r: True,
+              "e>=0.02": lambda r: r["eccentricity_bin"] == ">=0.02",
+              "e>=0.02, perigee below 600 km": lambda r: r["eccentricity_bin"] == ">=0.02"
+              and r["altitude_band"] in ("250-400", "400-600")}
+    out = {}
+    for est in ("ratio", "slope"):
+        for lab in DECAY_HORIZONS:
+            for n in RULE_FILES:
+                for g, keep in groups.items():
+                    xy = _pairs(rows, "_k_a_over_k_new", f"{est}_{lab}_{n}", keep)
+                    if len(xy) < 3:
+                        continue
+                    out[f"{est} {lab} {n} {g}"] = {
+                        "n": len(xy), "corr": float(np.corrcoef(xy[:, 0], xy[:, 1])[0, 1]),
+                        "slope": float(np.polyfit(xy[:, 0] - 1, xy[:, 1] - 1, 1)[0])}
+    for r in rows:
+        del r["_k_a_over_k_new"]
+    return out
+
+
+def phase_dependence(rows) -> dict:
+    """Median decay ratio by tercile of the first-perigee phase after the epoch, e >= 0.02,
+    per rule, horizon and estimator (truth's drag arrives at perigee)."""
+    out = {}
+    for n in RULE_FILES:
+        for est in ("ratio", "slope"):
+            for lab in DECAY_HORIZONS:
+                cells = []
+                for lo, hi in PHASE_TERCILES:
+                    xy = _pairs(rows, f"first_perigee_phase_{n}", f"{est}_{lab}_{n}",
+                                lambda r: r["eccentricity_bin"] == ">=0.02")
+                    m = (xy[:, 0] >= lo) & ((xy[:, 0] < hi) | (hi == 1.0))
+                    cells.append({"phase": [lo, hi], "n": int(m.sum()),
+                                  "median": float(np.median(xy[m, 1])) if m.any() else None})
+                out[f"{est} {lab} {n}"] = cells
+    return out
+
+
+def paired_median_change(abs_t_a: np.ndarray, abs_t_new: np.ndarray, rng) -> dict:
+    """Is a change in the median |T| between the rules more than sampling noise? A paired
+    bootstrap (windows resampled with both rules' values together) of median(|T|_new) -
+    median(|T|_A), with its 95% interval, plus the paired view: the share of windows
+    whose |T| is smaller under the new rule, a two-sided sign test (normal
+    approximation) and the median paired change."""
+    a, b = np.asarray(abs_t_a, float), np.asarray(abs_t_new, float)
+    if a.size < 3:
+        return {"n": int(a.size)}
+    idx = rng.integers(0, a.size, size=(BOOTSTRAP_N, a.size))
+    boot = np.median(b[idx], axis=1) - np.median(a[idx], axis=1)
+    d = b - a
+    n_nonzero = int(np.sum(d != 0))
+    return {"n": int(a.size), "median_a": float(np.median(a)), "median_new": float(np.median(b)),
+            "median_change": float(np.median(b) - np.median(a)),
+            "bootstrap_95": [float(x) for x in np.percentile(boot, [2.5, 97.5])],
+            "share_smaller_under_new": float(np.mean(d < 0)),
+            "sign_test_z": float((np.sum(d > 0) - n_nonzero / 2) / math.sqrt(n_nonzero / 4))
+            if n_nonzero else None,
+            "median_paired_change": float(np.median(d)), "mean_paired_change": float(d.mean())}
+
+
 def summarize(rows: list[dict], decay: bool, targets: bool) -> dict:
     s: dict = {"n_windows": len(rows),
                "errors": {n: sum(r[f"k_{n}"] is None for r in rows) for n in RULE_FILES},
@@ -282,8 +443,12 @@ def summarize(rows: list[dict], decay: bool, targets: bool) -> dict:
         s["decay_status"] = {n: {st: sum(r[f"status_{n}"] == st for r in rows)
                                  for st in sorted({str(r[f"status_{n}"]) for r in rows})}
                              for n in RULE_FILES}
-        s["decay_ratio"] = {n: {lab: grouped(rows, f"ratio_{lab}_{n}")
-                                for lab in ("2rev", "4rev", "1d")} for n in RULE_FILES}
+        s["decay_ratio_whole_periods"] = {n: {lab: grouped(rows, f"ratio_{lab}_{n}")
+                                              for lab in DECAY_HORIZONS} for n in RULE_FILES}
+        s["decay_ratio_slope"] = {n: {lab: grouped(rows, f"slope_{lab}_{n}")
+                                      for lab in DECAY_HORIZONS} for n in RULE_FILES}
+        s["decay_ratio_against_k_gap"] = gap_dependence(rows)
+        s["decay_ratio_by_first_perigee_phase"] = phase_dependence(rows)
     if targets:
         s["targets"] = {}
         for h in TARGET_HORIZONS_D:
@@ -293,6 +458,14 @@ def summarize(rows: list[dict], decay: bool, targets: bool) -> dict:
             d["abs_t_change_km"] = grouped(rows, f"abs_dt_{h:g}d")
             d["abs_t_new_minus_abs_t_a_km"] = grouped(rows, f"signed_dt_{h:g}d")
             d["abs_t_change_over_abs_t_rule_a"] = grouped(rows, f"rel_dt_{h:g}d")
+            rng = np.random.default_rng(BOOTSTRAP_SEED)
+            both = [r for r in rows if r[f"abs_dt_{h:g}d"] is not None]
+            d["paired_median_change_by_band"] = {
+                b: paired_median_change([r[f"abs_t_{h:g}d_rule_a"] for r in both
+                                         if r["altitude_band"] == b],
+                                        [r[f"abs_t_{h:g}d_decay_rev"] for r in both
+                                         if r["altitude_band"] == b], rng)
+                for b in sorted({r["altitude_band"] for r in both})}
             s["targets"][f"{h:g}d"] = d
     return s
 
@@ -334,13 +507,32 @@ def markdown(s: dict, info: dict) -> list[str]:
                     s["sgp4_rate_library_over_analytic"], digits=7)
     for n in RULE_FILES:
         out += md_table(f"k ({n})", s["k_a_and_k_new"][n])
-    if "decay_ratio" in s:
+    if "decay_ratio_whole_periods" in s:
         out += [f"Decay-run statuses: {s['decay_status']}", ""]
-        for lab in ("2rev", "4rev", "1d"):
+        for lab in DECAY_HORIZONS:
+            what = ("averaged over the last whole revolution within the day" if lab == "1d"
+                    else "at exactly n periods after the epoch")
             for n in RULE_FILES:
-                out += md_table(f"truth drag decay / SGP4 mean decay, {lab}, {n}",
-                                s["decay_ratio"][n][lab],
+                out += md_table(f"truth drag decay / SGP4 mean decay, {lab}, {n} ({what})",
+                                s["decay_ratio_whole_periods"][n][lab],
                                 ("p5", "median", "p95", "mean_abs_dev_from_1"))
+        for lab in DECAY_HORIZONS:
+            for n in RULE_FILES:
+                out += md_table(f"secondary: least-squares slope ratio, {lab}, {n} "
+                                "(depends on perigee phase for eccentric orbits)",
+                                s["decay_ratio_slope"][n][lab],
+                                ("p5", "median", "p95", "mean_abs_dev_from_1"))
+        out += ["**Decay ratio against the gap between the rules, x = k_A / k_new** "
+                "(correlation; slope of ratio - 1 on x - 1)", "",
+                "| estimator, horizon, rule, group | n | corr | slope |", "|---|---|---|---|"]
+        out += [f"| {k} | {v['n']} | {v['corr']:+.2f} | {v['slope']:+.2f} |"
+                for k, v in s["decay_ratio_against_k_gap"].items()]
+        out += ["", "**Median decay ratio by first-perigee phase tercile, e >= 0.02**", "",
+                "| estimator, horizon, rule | 0-1/3 | 1/3-2/3 | 2/3-1 |", "|---|---|---|---|"]
+        out += ["| " + k + " | " + " | ".join(f"{fmt(c['median'], 4)} (n {c['n']})"
+                                              for c in v) + " |"
+                for k, v in s["decay_ratio_by_first_perigee_phase"].items()]
+        out += [""]
     if "targets" in s:
         for h, d in s["targets"].items():
             for n in RULE_FILES:
@@ -352,6 +544,21 @@ def markdown(s: dict, info: dict) -> list[str]:
                             d["abs_t_new_minus_abs_t_a_km"], ("p5", "median", "p95"))
             out += md_table(f"| |T|_new - |T|_A | / |T|_A at {h}",
                             d["abs_t_change_over_abs_t_rule_a"], ("median", "p95", "max"))
+            out += [f"**Median |T| at {h} by band, rule A against the new rule (km): paired "
+                    "bootstrap of the change, sign of the paired change**", "",
+                    "| band | n | median A | median new | change | bootstrap 95% | "
+                    "smaller under new | sign test z | median paired change |",
+                    "|---|---|---|---|---|---|---|---|---|"]
+            for b, c in d["paired_median_change_by_band"].items():
+                if "median_a" not in c:
+                    continue
+                lo, hi = c["bootstrap_95"]
+                z = "-" if c["sign_test_z"] is None else f"{c['sign_test_z']:+.2f}"
+                out.append(f"| {b} | {c['n']} | {fmt(c['median_a'])} | {fmt(c['median_new'])} "
+                           f"| {c['median_change']:+.3g} | {lo:+.3g} to {hi:+.3g} | "
+                           f"{c['share_smaller_under_new']:.2f} | {z} | "
+                           f"{c['median_paired_change']:+.3g} |")
+            out += [""]
     if info.get("reproduction"):
         out += [f"Rule-A rerun against the earlier rule-A run: {info['reproduction']}", ""]
     return out
@@ -401,7 +608,6 @@ def main(argv=None) -> int:
     starts = sgp4_epoch_states(sample)
     samples = truth_prop.fit_samples_from_elsets(sample, cfg_new)
     sats = satrecs_from_elsets(sample)
-    dt = DECAY_STEP_S * np.arange(int(DECAY_HORIZON_S / DECAY_STEP_S) + 1)
     jobs, pre = [], []
     for i, (st, sm, sat) in enumerate(zip(starts, samples, sats, strict=True)):
         if st.trajectory is None or not sm.status.ok:
@@ -412,7 +618,9 @@ def main(argv=None) -> int:
         exact = truth_prop.fit_samples_from_elsets(sample.slice(i, 1), ex_cfg)[0]
         if not exact.status.ok:
             raise SystemExit(f"window {i}: no exact-period samples")
-        # SGP4's own mean a after the epoch, for the decay check only (never a factor)
+        # SGP4's own mean a after the epoch, for the decay check only (never a factor),
+        # on the 60 s grid plus every whole period
+        dt = decay_times(period)
         am_fwd = np.empty(dt.size)
         for j, x in enumerate(dt):
             err, _, _ = sat.sgp4_tsince(float(x) / 60.0)
@@ -430,7 +638,7 @@ def main(argv=None) -> int:
                     "sgp4_side_over_analytic": side / (rate * float(t_cal[-1] - t_cal[0])),
                     "sgp4_rate_lib_over_analytic": float(lib[1] - lib[0]) / 30.0 / rate})
         bstar = float(rows_in[i]["bstar_per_earth_radii"])
-        jobs.append((st.trajectory, tr, exact.trajectory, bstar, am_fwd, period))
+        jobs.append((st.trajectory, tr, exact.trajectory, bstar, dt, am_fwd, period))
     t_sgp4 = time.perf_counter() - t_start
 
     import multiprocessing as mp
@@ -465,8 +673,10 @@ def main(argv=None) -> int:
             row[f"a2m_{n}"] = c["cal"]["area_to_mass_m2_per_kg"] if ok else None
             row[f"error_{n}"] = c.get("error")
             row[f"status_{n}"] = c.get("status")
-            for lab in ("2rev", "4rev", "1d"):
+            for lab in DECAY_HORIZONS:
                 row[f"ratio_{lab}_{n}"] = c.get(f"ratio_{lab}")
+                row[f"slope_{lab}_{n}"] = c.get(f"slope_{lab}")
+            row[f"first_perigee_phase_{n}"] = c.get("first_perigee_phase")
             row[f"truth_wall_s_{n}"] = c.get("truth_wall_s")
         row["k_new_over_k_a"] = (row["k_decay_rev"] / row["k_rule_a"]
                                  if row["k_decay_rev"] and row["k_rule_a"] else None)

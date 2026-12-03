@@ -379,6 +379,17 @@ def load_truth_config(path: str | Path = CONFIG_PATH) -> TruthConfig:
                              f"{DECAY_SPAN_REVOLUTION!r} (or use decay_span_days), "
                              f"got {cal['decay_span']!r}")
         fit["decay_span_s"] = DECAY_SPAN_REVOLUTION
+    # A span setting belongs to a calibrated rule. Under "bstar" (named, or by a file
+    # that names no rule, as a copy with its rule line dropped would) it is refused
+    # rather than carried silently. No saved config has one: span settings came with
+    # the calibrated rules.
+    if ("decay_span_days" in cal or "decay_span" in cal) and (
+            fit["area_to_mass_rule"] not in CALIBRATED_AREA_TO_MASS_RULES):
+        named = ("names no area_to_mass_rule (so 'bstar')" if "area_to_mass_rule" not in drag
+                 else f"names area_to_mass_rule {fit['area_to_mass_rule']!r}")
+        raise ValueError(f"[truth.drag] {named} but [truth.drag.calibration] sets a decay "
+                         "span, which only a calibrated rule uses; name the rule or remove "
+                         "the span")
     return TruthConfig(
         status=t["status"],
         orekit_data_commit=t["data"]["orekit_data_commit"],

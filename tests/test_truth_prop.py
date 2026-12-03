@@ -477,10 +477,10 @@ def test_default_is_the_fitted_rule_with_a_quarter_day_span(tmp_path):
     text = (REPO / "config" / "truth.toml").read_text()
     assert 'rule = "fit_to_sgp4_before_epoch"' in text
     old = "\n".join(line for line in text.splitlines()
-                    if not line.startswith(("fit_", "area_to_mass_rule")))
+                    if not line.startswith(("fit_", "area_to_mass_rule", "decay_span")))
     old = old.replace('rule = "fit_to_sgp4_before_epoch"', 'rule = "preserve_sgp4_mean_motion"')
     (tmp_path / "old.toml").write_text(old)
-    assert T.load_truth_config(tmp_path / "old.toml") == epoch_cfg()
+    assert T.load_truth_config(tmp_path / "old.toml") == epoch_cfg(decay_span_s=None)
     for bad in (
         dict(fit_span_s=0.0),
         dict(fit_step_s=-60.0),
@@ -1563,13 +1563,15 @@ def test_default_area_to_mass_rule_is_the_one_revolution_decay_match(tmp_path):
     assert cfg.decay_span_s == T.DECAY_SPAN_REVOLUTION == "revolution"
     # the dataclass default is the configured truth too
     assert T.TruthConfig.__dataclass_fields__["area_to_mass_rule"].default == DECAY_MATCH_REV
-    # a file that names no rule (every file written before 2026-11-29) is the B* rule
+    # a file that names no rule (every file written before 2026-11-29, which has no span
+    # setting either) is the B* rule
     text = (REPO / "config" / "truth.toml").read_text()
     assert 'area_to_mass_rule = "bstar_decay_match_rev"' in text
-    old = "\n".join(ln for ln in text.splitlines() if not ln.startswith("area_to_mass_rule"))
+    old = "\n".join(ln for ln in text.splitlines()
+                    if not ln.startswith(("area_to_mass_rule", "decay_span")))
     (tmp_path / "old.toml").write_text(old)
     assert T.load_truth_config(tmp_path / "old.toml") == dataclasses.replace(
-        cfg, area_to_mass_rule=BSTAR)
+        cfg, area_to_mass_rule=BSTAR, decay_span_s=None)
     # the calibration needs the fitted start: an epoch-state rule must name "bstar"
     with pytest.raises(ValueError, match="fitted start"):
         dataclasses.replace(cfg, start_rule=EPOCH)
@@ -1609,6 +1611,32 @@ def test_decay_span_setting(tmp_path):
     assert dataclasses.replace(base, area_to_mass_rule=DENSITY_RATIO).decay_span_s == "revolution"
     assert dataclasses.replace(base, area_to_mass_rule=DECAY_MATCH_REV,
                                decay_span_s=None).decay_span_s == "revolution"
+
+
+def test_span_setting_without_a_calibrated_rule_is_refused(tmp_path):
+    """A copy of truth.toml with its rule line dropped would load as "bstar"; with the span
+    setting still in it, the loader refuses it rather than carry the span silently. The
+    same for a file that names "bstar" with a span. Without the span the copy loads as
+    "bstar", as saved configs from before the rule existed do."""
+    text = (REPO / "config" / "truth.toml").read_text()
+    rule_line = 'area_to_mass_rule = "bstar_decay_match_rev"\n'
+    span_line = '\ndecay_span = "revolution"\n'
+    assert text.count(rule_line) == 1 and text.count(span_line) == 1
+    no_rule = text.replace(rule_line, "")
+    (tmp_path / "no_rule.toml").write_text(no_rule)
+    with pytest.raises(ValueError, match="names no area_to_mass_rule .* decay span"):
+        T.load_truth_config(tmp_path / "no_rule.toml")
+    (tmp_path / "no_rule_days.toml").write_text(
+        no_rule.replace(span_line, "\ndecay_span_days = 0.25\n"))
+    with pytest.raises(ValueError, match="decay span"):
+        T.load_truth_config(tmp_path / "no_rule_days.toml")
+    (tmp_path / "bstar_span.toml").write_text(
+        text.replace(rule_line, 'area_to_mass_rule = "bstar"\n'))
+    with pytest.raises(ValueError, match="names area_to_mass_rule 'bstar' .* decay span"):
+        T.load_truth_config(tmp_path / "bstar_span.toml")
+    (tmp_path / "no_rule_no_span.toml").write_text(no_rule.replace(span_line, "\n"))
+    old_style = T.load_truth_config(tmp_path / "no_rule_no_span.toml")
+    assert (old_style.area_to_mass_rule, old_style.decay_span_s) == (BSTAR, None)
 
 
 def test_every_tracked_truth_config_names_its_area_to_mass_rule():
@@ -1983,6 +2011,56 @@ def test_calibrated_rules_read_no_sgp4_state_after_the_epoch(ctx, sw_copy, monke
     again = T.calibrate_area_to_mass(init, clean, row["bstar_per_earth_radii"], cfg, sw_copy)
     assert res.area_to_mass_calibration.rule == rule
     assert res.area_to_mass_calibration.factor == again.factor
+
+
+@datagen
+@pytest.mark.parametrize("rule", T.CALIBRATED_AREA_TO_MASS_RULES)
+def test_calibration_reads_no_space_weather_after_the_epochs_slot(ctx, tmp_path, rule):
+    """The space-weather side of the leak boundary, for every calibrated rule. k is the
+    same, to the bit, when the copy's later days (3-hour Kp and ap, daily Kp sum and Ap,
+    F10.7 observed and adjusted, their 81-day means) and the epoch day's later 3-hour
+    slots (and its daily Kp sum and Ap, which summarise them) are altered. It changes
+    when the ap of the slot containing the epoch is altered: the last samples read that
+    slot, which runs up to 3 hours past the epoch."""
+    from orbit_correction.spaceweather import parse_spaceweather
+
+    epoch_utc, slot = "2024-06-15T13:30:00", 4  # 12-15 UT, three later slots that day
+    el = _gravity_elset(_gp_record(25544), epoch_utc, hp_km=350.0, e=0.03, bstar=3e-4)
+    row, init = _fit_inputs(el)
+    cfg = _fit_cfg(area_to_mass_rule=rule)
+    samples = T.fit_samples_from_elsets(el, cfg)[0].trajectory
+    t0, bstar = row["epoch_tt_s"], row["bstar_per_earth_radii"]
+    sw = parse_spaceweather(SW_FIXTURE)
+    day = np.datetime64(epoch_utc[:10], "D")
+    later, same = sw.dates > day, sw.dates == day
+    assert same.any() and later.any()
+
+    def factor(name, change=None):
+        kp, ap = sw.kp_x10.copy(), sw.ap.copy()
+        sc = {k: v.copy() for k, v in sw.scalars.items()}
+        if change:
+            change(kp, ap, sc)
+        copy = T.write_space_weather_copy(
+            dataclasses.replace(sw, kp_x10=kp, ap=ap, scalars=sc), tmp_path / f"{name}.txt",
+            t0 - cfg.fit_span_s, t0 + DAY)
+        return T.calibrate_area_to_mass(init, samples, bstar, cfg, copy).factor
+
+    def after_the_slot(kp, ap, sc):
+        kp[later], ap[later] = 70.0, 200.0
+        kp[same, slot + 1:], ap[same, slot + 1:] = 70.0, 200.0
+        for m in (later, same):
+            sc["kp_sum_x10"][m], sc["ap_avg"][m] = 560.0, 200.0
+        for name in ("f107_obs", "f107_adj"):
+            sc[name][later] += 100.0
+        for name in ("f107_obs_ctr81", "f107_adj_ctr81", "f107_obs_lst81", "f107_adj_lst81"):
+            sc[name][later] += 50.0
+
+    def the_slot(kp, ap, sc):
+        kp[same, slot], ap[same, slot] = 70.0, 200.0
+
+    base = factor("base")
+    assert factor("after_the_slot", after_the_slot) == base
+    assert abs(factor("the_slot", the_slot) / base - 1.0) > 1e-3
 
 
 # -- The configured rule: the decay match over the last revolution -------------------
